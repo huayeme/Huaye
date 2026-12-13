@@ -12,13 +12,10 @@ pub const RESIZE_EDGE_WIDTH: f32 = 6.0;
 pub const RESIZE_CORNER_SIZE: f32 = 14.0;
 
 pub const LOGO_OUTER_RATIO: f32 = 0.25;
-pub const LOGO_INNER_RATIO: f32 = 0.6;
-pub const LOGO_STROKE_RATIO: f32 = 0.06;
 pub const TITLE_SPACING_RATIO: f32 = 0.25;
 pub const TITLE_FONT_RATIO: f32 = 1.42;
 pub const BTN_RADIUS_RATIO: f32 = 0.15;
 pub const BTN_SPACING_RATIO: f32 = 0.38;
-pub const BTN_ICON_RATIO: f32 = 0.17;
 pub const BTN_STROKE_WIDTH: f32 = 0.5;
 pub const BTN_STROKE_ALPHA: u8 = 40;
 pub const BTN_HOVER_SCALE: f32 = 0.08;

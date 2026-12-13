@@ -1,4 +1,4 @@
-use crate::components::controls::{self, Icon};
+use crate::components::{controls, icons::Icon};
 use crate::components::three_panel::ThreePanelLayout;
 use crate::core::data_pipeline::RingBuffer;
 use crate::core::events::AppEvent;
@@ -687,7 +687,7 @@ impl Terminal {
         ] {
             ui.horizontal_wrapped(|ui| {
                 let (r, _) = ui.allocate_exact_size(egui::Vec2::splat(16.), egui::Sense::hover());
-                controls::icon(ui.painter(), r.center(), 15., kind, color);
+                kind.paint(ui.painter(), r.center(), 15., color);
                 label(ui, key);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(format!("{bytes} B"))
@@ -793,7 +793,7 @@ impl Terminal {
             if large {
                 let center = c - egui::vec2(0., 31.);
                 p.circle_filled(center, 32., t.logo_color.gamma_multiply(0.08));
-                controls::icon(p, center, 32., Icon::Wave, t.logo_color);
+                Icon::Wave.paint(p, center, 32., t.logo_color);
             }
             let (title, sub) = if self.paused {
                 ("已暂停显示", "点击继续显示，查看最新数据")

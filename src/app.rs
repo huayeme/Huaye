@@ -1,4 +1,4 @@
-use crate::components::decorations::*;
+use crate::components::{decorations::WindowButton, icons::Icon};
 use crate::core::events::AppEvent;
 use crate::core::module::AppModule;
 use crate::core::state::GlobalState;
@@ -619,8 +619,12 @@ impl eframe::App for MyApp {
                         let logo_center =
                             egui::pos2(title_bar_rect.min.x + spacing_px + logo_outer_r, center_y);
 
-                        let logo_color = fade_color(theme.logo_color);
-                        draw_flower_logo(painter, logo_center, title_h_f32, logo_color);
+                        Icon::Brand.paint(
+                            painter,
+                            logo_center,
+                            title_h_f32 * 0.60,
+                            fade_color(egui::Color32::WHITE),
+                        );
 
                         let dynamic_title_font_size =
                             (title_h_f32 * LOGO_OUTER_RATIO * TITLE_FONT_RATIO).round();
@@ -674,13 +678,23 @@ impl eframe::App for MyApp {
                             let btn_center = egui::pos2(*btn_x, center_y);
 
                             let hit_size = (base_btn_radius * 2.0 + btn_spacing - 2.0).min(30.);
-                            let btn_rect=egui::Rect::from_center_size(btn_center,egui::Vec2::splat(hit_size));
-                            let response = ui.interact(btn_rect,ui.scope_id().with(btn_type),egui::Sense::click())
+                            let btn_rect =
+                                egui::Rect::from_center_size(btn_center, egui::Vec2::splat(hit_size));
+                            let label = match btn_type {
+                                WindowButton::Settings => "设置",
+                                WindowButton::AI => "AI 助手（开发中）",
+                                WindowButton::Close => "关闭",
+                                WindowButton::Minimize => "最小化",
+                                WindowButton::Maximize if is_maximized => "还原",
+                                WindowButton::Maximize => "最大化",
+                            };
+                            let response = ui
+                                .interact(btn_rect, ui.scope_id().with(btn_type), egui::Sense::click())
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .on_hover_text(match btn_type {
-                                    WindowButton::Settings=>"设置",WindowButton::AI=>"AI 助手（开发中）",WindowButton::Close=>"关闭",
-                                    WindowButton::Minimize=>"最小化",WindowButton::Maximize=>if is_maximized {"还原"}else{"最大化"},
-                                });
+                                .on_hover_text(label);
+                            response.widget_info(|| {
+                                egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label)
+                            });
                             let is_truly_hovered = response.hovered();
                             is_hovering_buttons |= is_truly_hovered;
                             let hover_scale = ctx.animate_bool_with_time(
@@ -691,17 +705,46 @@ impl eframe::App for MyApp {
                             let current_btn_radius =
                                 base_btn_radius * (1.0 + BTN_HOVER_SCALE * hover_scale);
 
-                            if matches!(btn_type,WindowButton::Settings|WindowButton::AI) {
-                                let active = *btn_type==WindowButton::Settings && self.modules[self.current_index].id()=="settings";
-                                if active || is_truly_hovered {
-                                    painter.rect_filled(btn_rect,7,fade_color(theme.widget_bg_color));
+                            let focus_radius = theme.control_radius(btn_rect.size());
+                            let icon = btn_type.icon(is_maximized);
+                            if matches!(btn_type, WindowButton::Settings | WindowButton::AI) {
+                                let active = *btn_type == WindowButton::Settings
+                                    && self.modules[self.current_index].id() == "settings";
+                                let highlight = if active || response.has_focus() {
+                                    1.0
+                                } else {
+                                    hover_scale
+                                };
+                                if highlight > 0.0 {
+                                    painter.rect_filled(
+                                        btn_rect,
+                                        focus_radius,
+                                        fade_color(theme.widget_bg_color).gamma_multiply(highlight),
+                                    );
                                 }
-                                let color = if active || is_truly_hovered { fade_color(theme.logo_color) }else{ text_color.gamma_multiply(0.76) };
-                                draw_window_control_icon(painter,btn_center,hit_size*0.51,*btn_type,color,is_maximized);
+                                let color = if active || is_truly_hovered || response.has_focus() {
+                                    fade_color(theme.logo_color)
+                                } else {
+                                    text_color.gamma_multiply(0.76)
+                                };
+                                icon.paint(painter, btn_center, hit_size * 0.60, color);
                             } else {
                                 painter.circle_filled(btn_center, current_btn_radius, fade_color(*bg_col));
                                 painter.circle_stroke(btn_center,current_btn_radius,egui::Stroke::new(BTN_STROKE_WIDTH,fade_color(egui::Color32::from_black_alpha(BTN_STROKE_ALPHA))));
-                                draw_window_control_icon(painter,btn_center,current_btn_radius,*btn_type,fade_color(*icon_col).gamma_multiply(0.78+0.22*hover_scale),is_maximized);
+                                icon.paint(
+                                    painter,
+                                    btn_center,
+                                    current_btn_radius * 1.45,
+                                    fade_color(*icon_col).gamma_multiply(0.78 + 0.22 * hover_scale),
+                                );
+                            }
+                            if response.has_focus() {
+                                painter.rect_stroke(
+                                    btn_rect,
+                                    focus_radius,
+                                    egui::Stroke::new(1.0, fade_color(theme.logo_color)),
+                                    egui::StrokeKind::Inside,
+                                );
                             }
                             if response.clicked() {
                                 match btn_type {
@@ -749,7 +792,7 @@ impl eframe::App for MyApp {
                                     }
                                     WindowButton::AI => {
                                         let _ = self.event_tx.try_send(AppEvent::ToastRequest {
-                                            text: "AI 助手模块还在开发中哦！✨".to_string(),
+                                            text: "AI 助手正在开发中".to_string(),
                                             is_error: false,
                                         });
                                     }
@@ -959,7 +1002,7 @@ impl eframe::App for MyApp {
                             sandbox_ui.set_clip_rect(safe_content_rect);
                             sandbox_ui.set_opacity(ui_alpha_factor);
 
-                            // 🟩 Layer 1: 业务内容层
+                            // 业务内容层
                             if let Some(module) = self.modules.get_mut(self.current_index) {
                                 module.show_content(sandbox_ui, &self.state, &self.event_tx);
                             } else {
@@ -1009,7 +1052,7 @@ impl eframe::App for MyApp {
                     );
                 }
 
-                // 🟥 Layer 4: 全局强打断层 (Toast)
+                // 全局提示
                 if !self.toasts.is_empty() {
                     let fade_duration = 0.5;
 
@@ -1091,12 +1134,28 @@ impl eframe::App for MyApp {
                                             base_color.b(),
                                             (base_color.a() as f32 * item_alpha) as u8,
                                         );
-                                        let icon = if toast.is_error { "❌" } else { "✅" };
-                                        ui.label(
-                                            egui::RichText::new(format!("{} {}", icon, toast.text))
-                                                .color(color)
-                                                .size(theme.body_font_size as f32 + 2.0),
-                                        );
+                                        let (icon, icon_color) = if toast.is_error {
+                                            (Icon::Warning, theme.btn_close_bg)
+                                        } else {
+                                            (Icon::Success, theme.btn_max_bg)
+                                        };
+                                        ui.horizontal(|ui| {
+                                            let (rect, _) = ui.allocate_exact_size(
+                                                egui::Vec2::splat(20.0),
+                                                egui::Sense::hover(),
+                                            );
+                                            icon.paint(
+                                                ui.painter(),
+                                                rect.center(),
+                                                20.0,
+                                                icon_color.gamma_multiply(item_alpha),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(&toast.text)
+                                                    .color(color)
+                                                    .size(theme.body_font_size as f32 + 2.0),
+                                            );
+                                        });
                                     }
                                 });
                         });

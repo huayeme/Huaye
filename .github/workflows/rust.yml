@@ -36,10 +36,18 @@ jobs:
       - name: Build for Windows
         run: cargo build --release --target x86_64-pc-windows-gnu
 
-      # 5. 上传生成的 .exe 文件，以便你可以在 GitHub 页面下载
+      - name: Include MingCute license and source information
+        run: |
+          {
+            printf '%s\n\n' 'MingCute Core Regular icons: https://github.com/mingcute-design/mingcute-icons'
+            cat src/static/icons/mingcute/LICENSE
+          } > target/x86_64-pc-windows-gnu/release/MingCute-LICENSE.txt
+
+      # 5. 上传可执行文件及随附的图标许可
       - name: Upload Windows Artifact
         uses: actions/upload-artifact@v4
         with:
           name: windows-executable
-          # 编译出的 exe 文件会存放在这个路径下
-          path: target/x86_64-pc-windows-gnu/release/*.exe
+          path: |
+            target/x86_64-pc-windows-gnu/release/*.exe
+            target/x86_64-pc-windows-gnu/release/MingCute-LICENSE.txt

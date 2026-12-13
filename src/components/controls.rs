@@ -1,7 +1,7 @@
+use super::icons::Icon;
 use crate::core::theme::ThemeConfig;
 use egui::{
-    pos2, vec2, Align2, Color32, FontId, Painter, Pos2, Rect, Response, Sense, Stroke, StrokeKind,
-    Ui,
+    pos2, vec2, Align2, Color32, FontId, Rect, Response, Sense, Stroke, StrokeKind, Ui,
 };
 
 pub fn muted(t: &ThemeConfig) -> Color32 {
@@ -12,148 +12,22 @@ pub fn line(t: &ThemeConfig) -> Stroke {
     Stroke::new(1.0, t.text_color.gamma_multiply(0.10))
 }
 
-#[derive(Clone, Copy)]
-pub enum Icon {
-    Sliders,
-    Wave,
-    Send,
-    Refresh,
-    Down,
-    Up,
-    Trash,
-    Home,
-    Port,
-    Chart,
-    Copy,
-    Cpu,
-    Memory,
-}
-
-pub fn icon(p: &Painter, center: Pos2, size: f32, kind: Icon, color: Color32) {
-    let s = size / 20.0;
-    let pt = |x: f32, y: f32| center + vec2(x * s, y * s);
-    let stroke = Stroke::new((1.6 * s).max(1.1), color);
-    let path = |points: &[(f32, f32)]| {
-        p.add(egui::Shape::line(
-            points.iter().map(|&(x, y)| pt(x, y)).collect(),
-            stroke,
-        ));
-    };
-    let rect = |x: f32, y: f32, w: f32, h: f32| {
-        p.rect_stroke(
-            Rect::from_center_size(pt(x, y), vec2(w * s, h * s)),
-            (2. * s) as u8,
-            stroke,
-            StrokeKind::Middle,
-        );
-    };
-    match kind {
-        Icon::Sliders => {
-            for (x, y) in [(-3., -6.), (3., 0.), (-2., 6.)] {
-                path(&[(-8., y), (x - 2., y)]);
-                path(&[(x + 2., y), (8., y)]);
-                p.circle_stroke(pt(x, y), 2. * s, stroke);
-            }
-        }
-        Icon::Wave => {
-            for (i, h) in [1.5, 4., 7., 3., 8., 5., 2.].iter().enumerate() {
-                let x = (i as f32 - 3.) * 2.7;
-                p.line_segment([pt(x, -h), pt(x, *h)], stroke);
-                for y in [-h, *h] {
-                    p.circle_filled(pt(x, y), stroke.width / 2., color);
-                }
-            }
-        }
-        Icon::Send => {
-            path(&[(-8., -1.), (8., -8.), (2., 8.), (-1., 2.), (-8., -1.)]);
-            path(&[(-1., 2.), (8., -8.)]);
-        }
-        Icon::Refresh => {
-            p.add(egui::Shape::line(
-                (0..=30)
-                    .map(|i| {
-                        let a = (i as f32 * 10. + 5.).to_radians();
-                        pt(a.cos() * 6.7, a.sin() * 6.7)
-                    })
-                    .collect(),
-                stroke,
-            ));
-            path(&[(5., -9.), (5., -4.), (0., -4.)]);
-        }
-        Icon::Down | Icon::Up => {
-            let d = if matches!(kind, Icon::Up) { -1. } else { 1. };
-            path(&[(0., -7. * d), (0., 7. * d)]);
-            path(&[(-6., d), (0., 7. * d), (6., d)]);
-        }
-        Icon::Trash => {
-            path(&[(-8., -5.), (8., -5.)]);
-            path(&[(-3., -5.), (-2., -8.), (2., -8.), (3., -5.)]);
-            path(&[(-6., -4.), (-5., 8.), (5., 8.), (6., -4.)]);
-            for x in [-2., 2.] {
-                path(&[(x, -2.), (x, 5.)]);
-            }
-        }
-        Icon::Home => {
-            path(&[(-9., 0.), (0., -8.), (9., 0.)]);
-            path(&[
-                (-7., -1.),
-                (-7., 7.),
-                (-2., 7.),
-                (-2., 2.),
-                (2., 2.),
-                (2., 7.),
-                (7., 7.),
-                (7., -1.),
-            ]);
-        }
-        Icon::Port => {
-            rect(0., -1., 12., 9.);
-            for x in [-3., 3.] {
-                path(&[(x, -9.), (x, -6.)]);
-            }
-            path(&[(0., 4.), (0., 9.)]);
-        }
-        Icon::Chart => {
-            for (x, h) in [(-6., -1.), (0., -7.), (6., -4.)] {
-                path(&[(x, 7.), (x, h)]);
-            }
-            path(&[(-9., 7.), (9., 7.)]);
-        }
-        Icon::Copy => {
-            rect(2., 2., 11., 12.);
-            path(&[(-6., 4.), (-8., 4.), (-8., -8.), (3., -8.), (3., -6.)]);
-        }
-        Icon::Cpu => {
-            rect(0., 0., 12., 12.);
-            rect(0., 0., 5., 5.);
-            for x in [-3., 0., 3.] {
-                for y in [-1., 1.] {
-                    path(&[(x, y * 6.), (x, y * 9.)]);
-                    path(&[(y * 6., x), (y * 9., x)]);
-                }
-            }
-        }
-        Icon::Memory => {
-            rect(0., -1., 17., 10.);
-            for x in [-5., 0., 5.] {
-                path(&[(x, -3.), (x, 1.)]);
-                path(&[(x, 4.), (x, 7.)]);
-            }
-        }
-    }
-}
-
 pub fn tool(ui: &mut Ui, t: &ThemeConfig, glyph: Icon, hint: &str) -> Response {
     let (r, response) = ui.allocate_exact_size(vec2(27., 27.), Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), hint));
+    let radius = t.control_radius(r.size());
     if response.hovered() {
-        ui.painter().rect_filled(r, 6, t.widget_bg_color);
+        ui.painter().rect_filled(r, radius, t.widget_bg_color);
     }
-    icon(
+    if response.has_focus() {
+        ui.painter()
+            .rect_stroke(r, radius, Stroke::new(1., t.logo_color), StrokeKind::Inside);
+    }
+    glyph.paint(
         ui.painter(),
         r.center(),
         17.,
-        glyph,
-        if response.hovered() {
+        if response.hovered() || response.has_focus() {
             t.logo_color
         } else {
             muted(t)
@@ -220,7 +94,7 @@ pub fn segments(
         let mut center = item.center();
         if let Some(icons) = glyphs {
             let dx = label.chars().count() as f32 * 6.5 + 3.;
-            icon(ui.painter(), center - vec2(dx, 0.), 16., icons[i], color);
+            icons[i].paint(ui.painter(), center - vec2(dx, 0.), 16., color);
             center.x += 10.;
         }
         ui.painter().text(
@@ -240,7 +114,7 @@ pub fn segments(
 pub fn heading(ui: &mut Ui, t: &ThemeConfig, glyph: Icon, label: &str) {
     let compact = ui.available_width() < 140.;
     let (r, _) = ui.allocate_exact_size(vec2(20., 20.), Sense::hover());
-    icon(ui.painter(), r.center(), 19., glyph, t.logo_color);
+    glyph.paint(ui.painter(), r.center(), 19., t.logo_color);
     ui.label(
         egui::RichText::new(label)
             .strong()
@@ -298,7 +172,7 @@ pub fn status(
             (Icon::Cpu, format!("CPU  {:.1}%", cpu), 102.),
         ] {
             x -= w;
-            icon(ui.painter(), pos2(x + 9., cy), 16., glyph, muted(t));
+            glyph.paint(ui.painter(), pos2(x + 9., cy), 16., muted(t));
             ui.painter().text(
                 pos2(x + 23., cy),
                 Align2::LEFT_CENTER,
@@ -369,16 +243,17 @@ pub fn switch(ui: &mut Ui, t: &ThemeConfig, label: &str, value: &mut bool) -> Re
 }
 
 pub fn chevron(ui: &Ui, r: Rect, v: &egui::style::WidgetVisuals, open: bool) {
-    let d = if open { -1. } else { 1. };
-    let c = r.center();
-    ui.painter().add(egui::Shape::line(
-        vec![
-            c + vec2(-4., -2. * d),
-            c + vec2(0., 2. * d),
-            c + vec2(4., -2. * d),
-        ],
-        Stroke::new(1.45, v.fg_stroke.color.gamma_multiply(0.74)),
-    ));
+    let icon = if open {
+        Icon::ChevronUp
+    } else {
+        Icon::ChevronDown
+    };
+    icon.paint(
+        ui.painter(),
+        r.center(),
+        22.,
+        v.fg_stroke.color.gamma_multiply(0.74),
+    );
 }
 
 #[cfg(test)]
@@ -390,7 +265,7 @@ mod tests {
         for width in [300., 1000.] {
             let ctx = egui::Context::default();
             let t = ThemeConfig::default();
-            let area = Rect::from_min_size(Pos2::ZERO, vec2(width, 42.));
+            let area = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 42.));
             let x = if width > 575. {
                 width - 14. - 194. - 30. - 48.5
             } else {
