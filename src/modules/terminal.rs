@@ -10,6 +10,24 @@ use serialport::SerialPort;
 use std::io::Read;
 use std::time::Duration;
 
+fn send_text_bounds(frame: egui::Rect, radius: u8, line_height: f32) -> egui::Rect {
+    // 紧凑时先让出一行文字和光标的高度，再保留上下留白。
+    let line_height = line_height.max(1.0);
+    let vertical = ((frame.height() - line_height.ceil() - 2.0) * 0.5).clamp(0.0, 10.0);
+    // 横纵留白覆盖圆角，并给描边留出余量。
+    let horizontal = (f32::from(radius) - vertical + 2.0)
+        .max(12.0)
+        .min(frame.width() / 3.0);
+    let mut text = frame.shrink2(egui::vec2(horizontal, vertical));
+    // 少量放宽底部留白，避免仅差一两个像素就少显示一行。
+    let rows = ((text.height() + vertical.min(3.0)) / line_height).floor();
+    if rows >= 1.0 {
+        // 在列表顶部和末尾停下时，避免露出被截断的下一行文字。
+        text.max.y = text.top() + rows * line_height;
+    }
+    text
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DisplayMode {
     Ascii,
@@ -847,12 +865,13 @@ impl Terminal {
         let mut input = area;
         input.set_right(send_rect.left());
         let input = egui::Rect::from_min_max(input.min, input.max - egui::vec2(10., 0.));
+        let input_radius = t.control_radius(input.size());
         let mut enter = false;
         let mut focused = false;
         if input.is_positive() {
             ui.painter().rect(
                 input,
-                8,
+                input_radius,
                 t.widget_bg_color,
                 controls::line(t),
                 egui::StrokeKind::Inside,
@@ -868,35 +887,41 @@ impl Terminal {
             } else {
                 "输入数据，按 Ctrl + Enter 发送"
             };
-            let inner = input.shrink2(egui::vec2(10., 6.));
+            let line_height = ui.text_style_height(&egui::TextStyle::Body);
+            let inner = send_text_bounds(input, input_radius, line_height);
             if inner.is_positive() {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
-                    ui.set_clip_rect(inner);
-                    egui::ScrollArea::vertical().id_salt("tx").show(ui, |ui| {
-                        let id = ui.make_persistent_id("tx_text");
-                        if ui.memory(|m| m.has_focus(id)) {
-                            enter = ui.input_mut(|i| {
-                                i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter)
-                            });
-                        }
-                        let response = ui.add_sized(
-                            inner.size(),
-                            egui::TextEdit::multiline(&mut self.tx_text)
-                                .id(id)
-                                .hint_text(hint)
-                                .desired_width(f32::INFINITY)
-                                .desired_rows(1)
-                                .frame(egui::Frame::NONE),
-                        );
-                        focused = response.has_focus();
-                    });
+                    ui.shrink_clip_rect(inner);
+                    egui::ScrollArea::vertical()
+                        .id_salt("tx")
+                        .max_height(inner.height())
+                        .min_scrolled_height(0.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let id = ui.make_persistent_id("tx_text");
+                            if ui.memory(|m| m.has_focus(id)) {
+                                enter = ui.input_mut(|i| {
+                                    i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter)
+                                });
+                            }
+                            let response = ui.add(
+                                egui::TextEdit::multiline(&mut self.tx_text)
+                                    .id(id)
+                                    .hint_text(hint)
+                                    .min_size(inner.size())
+                                    .desired_width(f32::INFINITY)
+                                    .desired_rows(1)
+                                    .frame(egui::Frame::NONE),
+                            );
+                            focused = response.has_focus();
+                        });
                 });
             }
         }
         if focused {
             ui.painter().rect_stroke(
                 input,
-                8,
+                input_radius,
                 egui::Stroke::new(1., t.logo_color),
                 egui::StrokeKind::Inside,
             );
@@ -1005,6 +1030,21 @@ impl Terminal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn send_editor_insets_respect_line_height_and_rounded_corners() {
+        let regular = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(240.0, 68.0));
+        let text = send_text_bounds(regular, 8, 16.0);
+        assert_eq!(text.left_top(), egui::pos2(12.0, 10.0));
+        assert_eq!(text.height(), 48.0);
+
+        let compact = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(110.0, 28.0));
+        let large_line_height = 24.0;
+        let radius = 14;
+        let text = send_text_bounds(compact, radius, large_line_height);
+        assert_eq!(text.height(), large_line_height);
+        assert!(text.left() + text.top() >= f32::from(radius) + 2.0);
+    }
 
     #[test]
     fn failed_queue_preserves_draft_and_history() {
