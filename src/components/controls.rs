@@ -200,7 +200,36 @@ pub fn switch(ui: &mut Ui, t: &ThemeConfig, label: &str, value: &mut bool) -> Re
     } else {
         galley.size().x + 39.
     };
-    let (r, mut response) = ui.allocate_exact_size(vec2(w, 24.), Sense::click());
+    let (r, response) = ui.allocate_exact_size(vec2(w, 24.), Sense::click());
+    let response = switch_response(ui, t, r, response, label, value);
+    ui.painter().galley(
+        pos2(r.left(), r.center().y - galley.size().y / 2.),
+        galley,
+        muted(t),
+    );
+    response
+}
+
+pub fn switch_in_rect(
+    ui: &mut Ui,
+    t: &ThemeConfig,
+    rect: Rect,
+    label: &str,
+    value: &mut bool,
+) -> Response {
+    let id = ui.scope_id().with(("switch", label));
+    let response = ui.interact(rect, id, Sense::click());
+    switch_response(ui, t, rect, response, label, value)
+}
+
+fn switch_response(
+    ui: &Ui,
+    t: &ThemeConfig,
+    r: Rect,
+    mut response: Response,
+    label: &str,
+    value: &mut bool,
+) -> Response {
     if response.clicked() {
         *value = !*value;
         response.mark_changed();
@@ -225,11 +254,6 @@ pub fn switch(ui: &mut Ui, t: &ThemeConfig, label: &str, value: &mut bool) -> Re
     }
     ui.painter()
         .circle_filled(center + vec2(12. * a - 6., 0.), 7., Color32::WHITE);
-    ui.painter().galley(
-        pos2(r.left(), r.center().y - galley.size().y / 2.),
-        galley,
-        muted(t),
-    );
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 

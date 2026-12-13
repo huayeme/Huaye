@@ -109,90 +109,100 @@ impl SettingsModule {
     ) -> bool {
         let theme = &state.theme;
         let available = ctx.content_rect().size();
-        let width = (available.x - 64.).clamp(248., 820.);
-        let height = (available.y - 64.).clamp(178., 390.);
-        let wide = width >= 530.;
+        let width = (available.x - 64.).clamp(216., 700.);
+        let max_body_height = 310. + 8. * (setting_font(theme) - 14.).max(0.);
+        let body_height = (available.y - 112.).clamp(84., max_body_height);
+        let sidebar_width = (width * 0.28).clamp(82., 170.);
         let modal = controls::modal(egui::Id::unique("settings-modal"), theme).show(ctx, |ui| {
             ui.set_width(width);
+            ui.spacing_mut().item_spacing = egui::vec2(8., 8.);
             ui.horizontal(|ui| {
-                ui.heading(
-                    egui::RichText::new("设置")
-                        .size(theme.heading_font_size as f32)
-                        .strong(),
-                );
+                controls::heading(ui, theme, Icon::Settings, "设置");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if controls::tool(ui, theme, Icon::Close, "关闭设置", None).clicked() {
                         ui.close();
                     }
+                    self.search(ui, theme, (width * 0.43).clamp(104., 202.));
                 });
             });
-            ui.separator();
+            ui.add_space(2.);
 
-            if wide {
-                ui.horizontal_top(|ui| {
-                    let body_height = height - 38.;
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(174., body_height),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            ui.set_width(174.);
-                            self.search(ui, theme);
-                            ui.add_space(4.);
-                            for category in Category::ALL {
-                                if sidebar_item(ui, theme, category, self.category == category) {
-                                    self.category = category;
-                                    self.query.clear();
-                                }
-                            }
-                        },
-                    );
-                    ui.separator();
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(ui.available_width(), body_height),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| self.body(ui, state, tx, body_height),
-                    );
-                });
-            } else {
-                self.search(ui, theme);
-                ui.horizontal(|ui| {
-                    ui.visuals_mut().selection.bg_fill = theme.widget_bg_color;
-                    ui.visuals_mut().selection.stroke = egui::Stroke::new(1., theme.logo_color);
+            let (rect, _) =
+                ui.allocate_exact_size(egui::vec2(width, body_height), egui::Sense::hover());
+            let layout = egui::Layout::top_down(egui::Align::Min);
+            let sidebar =
+                egui::Rect::from_min_size(rect.min, egui::vec2(sidebar_width, body_height));
+            ui.painter()
+                .rect_filled(sidebar, theme.panel_radius(), theme.bg_color);
+            let navigation = sidebar.shrink(6.);
+            let mut nav = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt("settings-navigation")
+                    .max_rect(navigation)
+                    .layout(layout),
+            );
+            nav.shrink_clip_rect(navigation);
+            nav.spacing_mut().item_spacing.y = 4.;
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .show(&mut nav, |ui| {
                     for category in Category::ALL {
-                        if ui
-                            .selectable_label(self.category == category, category.label())
-                            .clicked()
-                        {
+                        let selected = self.category == category && self.query.trim().is_empty();
+                        if sidebar_item(ui, theme, category, selected) {
                             self.category = category;
                             self.query.clear();
                         }
                     }
                 });
-                ui.separator();
-                self.body(ui, state, tx, (height - 137.).max(58.));
-            }
+
+            let content =
+                egui::Rect::from_min_max(egui::pos2(sidebar.right() + 10., rect.top()), rect.max);
+            let mut body = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt("settings-body")
+                    .max_rect(content)
+                    .layout(layout),
+            );
+            body.shrink_clip_rect(content);
+            self.body(&mut body, state, tx, body_height);
         });
         modal.should_close()
     }
 
-    fn search(&mut self, ui: &mut egui::Ui, theme: &ThemeConfig) {
-        egui::Frame::NONE
+    fn search(&mut self, ui: &mut egui::Ui, theme: &ThemeConfig, width: f32) {
+        let frame = egui::Frame::new()
             .fill(theme.widget_bg_color)
-            .corner_radius(theme.ui_rounding)
-            .inner_margin(egui::Margin::symmetric(8, 4))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
+            .stroke(controls::line(theme))
+            .corner_radius(theme.control_radius(egui::vec2(width, 30.)))
+            .inner_margin(egui::Margin::symmetric(8, 3));
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, 30.),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                let search = frame.show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.x = 5.;
                     let (icon, _) =
-                        ui.allocate_exact_size(egui::Vec2::splat(16.), egui::Sense::hover());
-                    Icon::Search.paint(ui.painter(), icon.center(), 16., controls::muted(theme));
+                        ui.allocate_exact_size(egui::Vec2::splat(15.), egui::Sense::hover());
+                    Icon::Search.paint(ui.painter(), icon.center(), 15., controls::muted(theme));
                     ui.add(
                         egui::TextEdit::singleline(&mut self.query)
                             .hint_text("搜索设置")
-                            .desired_width(f32::INFINITY)
+                            .desired_width(width - 38.)
+                            .font(egui::FontId::proportional(setting_font(theme)))
                             .frame(egui::Frame::NONE),
-                    );
+                    )
                 });
-            });
+                if search.inner.has_focus() {
+                    ui.painter().rect_stroke(
+                        search.response.rect,
+                        frame.corner_radius,
+                        egui::Stroke::new(1., theme.logo_color),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+            },
+        );
     }
 
     fn body(
@@ -254,72 +264,114 @@ impl SettingsModule {
             ],
         );
         egui::ScrollArea::vertical()
-            .id_salt(("settings-content", self.category))
+            .id_salt(("settings-content", self.category, query.is_empty()))
             .max_height(height)
-            .min_scrolled_height(0.)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.set_width(ui.available_width());
                 let loading = self.theme_receiver.is_some();
-                if theme_visible {
-                    section(ui, "外观");
-                    row(ui, "主题", Some(&theme.name), |ui| {
-                        let label = if loading {
-                            "载入中…"
-                        } else {
-                            "载入主题…"
-                        };
-                        if ui.add_enabled(!loading, egui::Button::new(label)).clicked() {
-                            self.choose_theme(ui.ctx());
+                if theme_visible || drag_visible || reset_visible {
+                    panel(ui, theme, Category::General, None, |ui| {
+                        if theme_visible {
+                            setting_row(
+                                ui,
+                                theme,
+                                "主题",
+                                Some(&theme.name),
+                                action_width(theme),
+                                |ui| {
+                                    let label = if loading {
+                                        "载入中…"
+                                    } else {
+                                        "载入主题…"
+                                    };
+                                    if action_button(ui, theme, label, loading) {
+                                        self.choose_theme(ui.ctx());
+                                    }
+                                },
+                            );
                         }
-                    });
-                }
-                if drag_visible {
-                    section(ui, "窗口行为");
-                    let mut drag = state.drag_transparent_enabled;
-                    if controls::switch(ui, theme, "拖动时全透明", &mut drag)
-                        .on_hover_text("按住 Alt 也可暂时隐藏窗口内容")
-                        .changed()
-                    {
-                        let _ = tx.try_send(AppEvent::UpdateDragTransparent(drag));
-                    }
-                }
-                if reset_visible {
-                    section(ui, "默认设置");
-                    row(ui, "主题与窗口设置", None, |ui| {
-                        if ui
-                            .add_enabled(!loading, egui::Button::new("恢复默认"))
-                            .clicked()
-                        {
-                            Self::restore_defaults(tx);
+                        if drag_visible {
+                            if theme_visible {
+                                divider(ui, theme);
+                            }
+                            let mut drag = state.drag_transparent_enabled;
+                            if switch_row(
+                                ui,
+                                theme,
+                                "拖动时全透明",
+                                Some("按住 Alt 暂时隐藏内容。"),
+                                &mut drag,
+                            ) {
+                                let _ = tx.try_send(AppEvent::UpdateDragTransparent(drag));
+                            }
+                        }
+                        if reset_visible {
+                            if theme_visible || drag_visible {
+                                divider(ui, theme);
+                            }
+                            setting_row(
+                                ui,
+                                theme,
+                                "恢复默认设置",
+                                Some("恢复默认主题与窗口设置。"),
+                                action_width(theme),
+                                |ui| {
+                                    if action_button(ui, theme, "恢复默认", loading) {
+                                        Self::restore_defaults(tx);
+                                    }
+                                },
+                            );
                         }
                     });
                 }
                 if serial_visible {
-                    section(ui, "串口默认偏好");
-                    ui.label(
-                        egui::RichText::new("只用于下次启动。当前会话请在工作台调整。").weak(),
+                    panel(
+                        ui,
+                        theme,
+                        Category::Serial,
+                        Some("在下次启动时生效。当前会话可在工作台调整。"),
+                        |ui| {
+                            let mut preferences = state.serial_preferences;
+                            setting_row(ui, theme, "接收格式", None, 116., |ui| {
+                                format_choice(ui, theme, &mut preferences.receive_format);
+                            });
+                            divider(ui, theme);
+                            setting_row(ui, theme, "发送格式", None, 116., |ui| {
+                                format_choice(ui, theme, &mut preferences.send_format);
+                            });
+                            divider(ui, theme);
+                            switch_row(
+                                ui,
+                                theme,
+                                "显示时间戳",
+                                None,
+                                &mut preferences.show_timestamp,
+                            );
+                            divider(ui, theme);
+                            switch_row(ui, theme, "自动滚动", None, &mut preferences.auto_scroll);
+                            divider(ui, theme);
+                            switch_row(ui, theme, "追加 CRLF", None, &mut preferences.append_crlf);
+                            if preferences != state.serial_preferences {
+                                let _ = tx.try_send(AppEvent::UpdateSerialPreferences(preferences));
+                            }
+                        },
                     );
-                    let mut preferences = state.serial_preferences;
-                    row(ui, "接收格式", None, |ui| {
-                        format_choice(ui, "default-rx-format", &mut preferences.receive_format);
-                    });
-                    row(ui, "发送格式", None, |ui| {
-                        format_choice(ui, "default-tx-format", &mut preferences.send_format);
-                    });
-                    controls::switch(ui, theme, "显示时间戳", &mut preferences.show_timestamp);
-                    controls::switch(ui, theme, "自动滚动", &mut preferences.auto_scroll);
-                    controls::switch(ui, theme, "追加 CRLF", &mut preferences.append_crlf);
-                    if preferences != state.serial_preferences {
-                        let _ = tx.try_send(AppEvent::UpdateSerialPreferences(preferences));
-                    }
                 }
                 if capture_visible {
-                    let mut preferences = state.capture_preferences.clone();
-                    capture_settings(ui, theme, &mut preferences);
-                    if preferences != state.capture_preferences {
-                        let _ = tx.try_send(AppEvent::UpdateCapturePreferences(preferences));
-                    }
+                    panel(
+                        ui,
+                        theme,
+                        Category::Capture,
+                        Some("在下次打开串口时生效。"),
+                        |ui| {
+                            let mut preferences = state.capture_preferences.clone();
+                            capture_settings(ui, theme, &mut preferences);
+                            if preferences != state.capture_preferences {
+                                let _ =
+                                    tx.try_send(AppEvent::UpdateCapturePreferences(preferences));
+                            }
+                        },
+                    );
                 }
                 if !theme_visible
                     && !drag_visible
@@ -327,47 +379,163 @@ impl SettingsModule {
                     && !serial_visible
                     && !capture_visible
                 {
-                    ui.label("未找到匹配的设置");
+                    ui.label(egui::RichText::new("未找到匹配的设置").color(controls::muted(theme)));
                 }
             });
     }
 }
 
-fn capture_settings(ui: &mut egui::Ui, theme: &ThemeConfig, preferences: &mut CapturePreferences) {
-    section(ui, "串口自动保存");
-    ui.label(egui::RichText::new("设置在下次打开串口时生效。").weak());
-    controls::switch(ui, theme, "保存原始收发字节", &mut preferences.raw)
-        .on_hover_text("将发送和接收的原始字节分别保存为 BIN 文件");
-    controls::switch(ui, theme, "保存可读收发日志", &mut preferences.readable)
-        .on_hover_text("将带时间和方向的数据保存为 UTF-8 日志");
+fn setting_font(theme: &ThemeConfig) -> f32 {
+    (theme.body_font_size as f32).clamp(11., 20.)
+}
 
-    ui.add_space(6.);
-    ui.label("保存目录");
+fn panel(
+    ui: &mut egui::Ui,
+    theme: &ThemeConfig,
+    category: Category,
+    description: Option<&str>,
+    content: impl FnOnce(&mut egui::Ui),
+) {
+    egui::Frame::new()
+        .stroke(controls::line(theme))
+        .corner_radius(theme.panel_radius())
+        .inner_margin(egui::Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing = egui::vec2(8., 5.);
+            ui.horizontal(|ui| controls::heading(ui, theme, category.icon(), category.label()));
+            if let Some(text) = description {
+                muted_label(ui, theme, text);
+            }
+            divider(ui, theme);
+            content(ui);
+        });
+}
+
+fn divider(ui: &mut egui::Ui, theme: &ThemeConfig) {
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.), egui::Sense::hover());
+    ui.painter()
+        .hline(rect.x_range(), rect.center().y, controls::line(theme));
+}
+
+fn muted_label(ui: &mut egui::Ui, theme: &ThemeConfig, text: &str) {
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new(text)
+                .size((setting_font(theme) - 1.).max(11.))
+                .color(controls::muted(theme)),
+        )
+        .wrap(),
+    );
+}
+
+fn capture_settings(ui: &mut egui::Ui, theme: &ThemeConfig, preferences: &mut CapturePreferences) {
+    switch_row(
+        ui,
+        theme,
+        "保存原始收发字节",
+        Some("分别保存发送与接收的 BIN 文件。"),
+        &mut preferences.raw,
+    );
+    divider(ui, theme);
+    switch_row(
+        ui,
+        theme,
+        "保存可读收发日志",
+        Some("保存带时间和方向的 UTF-8 日志。"),
+        &mut preferences.readable,
+    );
+    divider(ui, theme);
+    let label = ui.label(egui::RichText::new("保存目录").size(setting_font(theme)));
     ui.add(
         egui::TextEdit::singleline(&mut preferences.directory)
             .id_salt("capture-directory")
             .hint_text("程序目录下的 captures")
+            .font(egui::FontId::proportional(setting_font(theme)))
             .desired_width(f32::INFINITY),
     )
+    .labelled_by(label.id)
     .on_hover_text("可输入或粘贴目录。相对路径从程序目录开始。");
-    ui.add_space(6.);
-    ui.label(egui::RichText::new("每次连接单独建档，达到 64 MiB 或 30 分钟时分段。").weak());
-    ui.label(egui::RichText::new("可用空间低于 256 MiB 时停止保存并提示。已有文件保留。").weak());
+    muted_label(ui, theme, "相对路径从程序目录开始。");
+    ui.add_space(4.);
+    muted_label(ui, theme, "每次连接单独建档，达到 64 MiB 或 30 分钟时分段。可用空间低于 256 MiB 时停止保存并提示，已有文件保留。");
 }
 
-fn format_choice(ui: &mut egui::Ui, id: &str, format: &mut DisplayMode) {
-    let label = match format {
-        DisplayMode::Ascii => "UTF-8",
-        DisplayMode::Hex => "HEX",
+fn format_choice(ui: &mut egui::Ui, theme: &ThemeConfig, format: &mut DisplayMode) {
+    let selected = match format {
+        DisplayMode::Ascii => 0,
+        DisplayMode::Hex => 1,
     };
-    egui::ComboBox::from_id_salt(id)
-        .width(115.)
-        .selected_text(label)
-        .icon(controls::chevron)
-        .show_ui(ui, |ui| {
-            ui.selectable_value(format, DisplayMode::Ascii, "UTF-8");
-            ui.selectable_value(format, DisplayMode::Hex, "HEX");
-        });
+    if let Some(index) = controls::segments(ui, theme, ["UTF-8", "HEX"], Some(selected), 116.) {
+        *format = [DisplayMode::Ascii, DisplayMode::Hex][index];
+    }
+}
+
+fn action_button(ui: &mut egui::Ui, theme: &ThemeConfig, label: &str, disabled: bool) -> bool {
+    ui.add_enabled(
+        !disabled,
+        egui::Button::new(egui::RichText::new(label).size(setting_font(theme)))
+            .min_size(egui::vec2(action_width(theme), 28.)),
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+    .clicked()
+}
+
+fn action_width(theme: &ThemeConfig) -> f32 {
+    (setting_font(theme) * 5.3 + 18.).max(100.)
+}
+
+fn setting_row(
+    ui: &mut egui::Ui,
+    theme: &ThemeConfig,
+    label: &str,
+    detail: Option<&str>,
+    control_width: f32,
+    action: impl FnOnce(&mut egui::Ui),
+) -> egui::Rect {
+    let label_ui = |ui: &mut egui::Ui| {
+        ui.spacing_mut().item_spacing.y = 2.;
+        ui.add(egui::Label::new(egui::RichText::new(label).size(setting_font(theme))).wrap());
+        if let Some(text) = detail {
+            muted_label(ui, theme, text);
+        }
+    };
+    let width = ui.available_width();
+    ui.push_id(label, |ui| {
+        if control_width > 32. && width - control_width < 96. {
+            ui.scope(label_ui);
+            action(ui);
+        } else {
+            ui.horizontal(|ui| {
+                let label_width = width - control_width - ui.spacing().item_spacing.x;
+                ui.allocate_ui_with_layout(
+                    egui::vec2(label_width, 27.),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_width(label_width);
+                        label_ui(ui);
+                    },
+                );
+                action(ui);
+            });
+        }
+    })
+    .response
+    .rect
+}
+
+fn switch_row(
+    ui: &mut egui::Ui,
+    theme: &ThemeConfig,
+    label: &str,
+    detail: Option<&str>,
+    value: &mut bool,
+) -> bool {
+    let rect = setting_row(ui, theme, label, detail, 30., |ui| {
+        ui.allocate_space(egui::vec2(30., 24.));
+    });
+    controls::switch_in_rect(ui, theme, rect, label, value).changed()
 }
 
 fn read_theme_file(path: &std::path::Path) -> Result<String, String> {
@@ -398,8 +566,17 @@ fn sidebar_item(
     category: Category,
     selected: bool,
 ) -> bool {
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.), egui::Sense::click());
+    let wide = ui.available_width() >= (44. + 5. * setting_font(theme)).max(128.);
+    let font = egui::FontId::proportional(if wide {
+        setting_font(theme)
+    } else {
+        setting_font(theme).min(13.)
+    });
+    let height = if wide { 36. } else { 45. };
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), height),
+        egui::Sense::click(),
+    );
     response.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::Role::Button,
@@ -408,67 +585,75 @@ fn sidebar_item(
             category.label(),
         )
     });
-    if selected || response.hovered() || response.has_focus() {
-        ui.painter().rect_filled(
+    let radius = theme.control_radius(rect.size());
+    if selected {
+        ui.painter().rect(
             rect,
-            theme.control_radius(rect.size()),
-            theme.widget_bg_color,
+            radius,
+            theme.title_bg_color,
+            controls::line(theme),
+            egui::StrokeKind::Inside,
         );
     }
-    let color = if selected {
-        theme.logo_color
+    if response.is_pointer_button_down_on() || (response.hovered() && !selected) {
+        ui.painter().rect_filled(
+            rect,
+            radius,
+            theme
+                .logo_color
+                .gamma_multiply(if response.is_pointer_button_down_on() {
+                    0.14
+                } else {
+                    0.07
+                }),
+        );
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            radius,
+            egui::Stroke::new(1., theme.logo_color),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let active = selected || response.hovered() || response.has_focus();
+    let (icon_pos, text_pos, align) = if wide {
+        (
+            rect.left_center() + egui::vec2(17., 0.),
+            rect.left_center() + egui::vec2(34., 0.),
+            egui::Align2::LEFT_CENTER,
+        )
     } else {
-        theme.text_color
+        (
+            rect.center_top() + egui::vec2(0., 13.),
+            rect.center_bottom() - egui::vec2(0., 12.),
+            egui::Align2::CENTER_CENTER,
+        )
     };
     category.icon().paint(
         ui.painter(),
-        rect.left_center() + egui::vec2(15., 0.),
-        16.,
-        color,
+        icon_pos,
+        17.,
+        if active {
+            theme.logo_color
+        } else {
+            controls::muted(theme)
+        },
     );
     ui.painter().text(
-        rect.left_center() + egui::vec2(30., 0.),
-        egui::Align2::LEFT_CENTER,
+        text_pos,
+        align,
         category.label(),
-        egui::FontId::proportional(theme.body_font_size as f32),
-        color,
+        font,
+        if active {
+            theme.logo_color
+        } else {
+            theme.text_color
+        },
     );
     response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .clicked()
-}
-
-fn section(ui: &mut egui::Ui, title: &str) {
-    ui.add_space(8.);
-    ui.label(egui::RichText::new(title).strong());
-    ui.separator();
-}
-
-fn row(ui: &mut egui::Ui, label: &str, detail: Option<&str>, action: impl FnOnce(&mut egui::Ui)) {
-    let row_height = if detail.is_some() { 43. } else { 31. };
-    let (rect, _) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), row_height),
-        egui::Sense::hover(),
-    );
-    let mut row = ui.new_child(
-        egui::UiBuilder::new()
-            .id_salt(label)
-            .max_rect(rect)
-            .layout(egui::Layout::right_to_left(egui::Align::Center)),
-    );
-    row.shrink_clip_rect(rect);
-    action(&mut row);
-    if let Some(detail) = detail {
-        row.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
-            ui.add(egui::Label::new(label).truncate());
-            ui.add(egui::Label::new(egui::RichText::new(detail).weak()).truncate())
-                .on_hover_text(detail);
-        });
-    } else {
-        row.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            ui.add(egui::Label::new(label).truncate());
-        });
-    }
 }
 
 #[cfg(test)]
@@ -476,38 +661,169 @@ mod tests {
     use super::*;
 
     #[test]
-    fn modal_stays_open_at_compact_and_desktop_sizes() {
-        for size in [egui::vec2(352., 272.), egui::vec2(1024., 650.)] {
+    fn settings_keep_navigation_beside_the_content_at_both_window_sizes() {
+        for (size, custom) in [
+            (egui::vec2(352., 272.), true),
+            (egui::vec2(1024., 650.), false),
+        ] {
             let ctx = egui::Context::default();
-            let state = GlobalState::default();
-            let (tx, _) = flume::unbounded();
+            crate::setup_custom_fonts(&ctx);
+            let mut state = GlobalState::default();
+            if custom {
+                state.theme.body_font_size = 19;
+                state.theme.heading_font_size = 24;
+                state.theme.ui_rounding = 4;
+            }
+            let (tx, _rx) = flume::unbounded();
             let mut settings = SettingsModule::new();
             let window = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
             for category in Category::ALL {
                 settings.category = category;
-                for _ in 0..2 {
-                    let input = egui::RawInput {
-                        screen_rect: Some(window),
-                        ..Default::default()
-                    };
-                    let mut output = ctx.run_ui(input, |ui| {
-                        assert!(!settings.show(ui.ctx(), &state, &tx));
-                    });
-                    let dialog = output.shapes.iter().find_map(|shape| match &shape.shape {
-                        egui::Shape::Rect(rect)
-                            if rect.fill == state.theme.title_bg_color
-                                && rect.corner_radius.nw == state.theme.panel_radius() =>
-                        {
-                            Some(rect.rect)
-                        }
-                        _ => None,
-                    });
-                    if let Some(rect) = dialog {
-                        assert!(window.shrink(8.).contains_rect(rect));
-                    }
-                    output.textures_delta.clear();
+                render(&ctx, &mut settings, &state, &tx, window, Vec::new());
+                let output = render(&ctx, &mut settings, &state, &tx, window, Vec::new());
+                let dialog = output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| modal_rect(&shape.shape, &state.theme))
+                    .unwrap();
+                assert!(window.shrink(8.).contains_rect(dialog));
+                let body_label = match category {
+                    Category::General => "主题",
+                    Category::Serial => "接收格式",
+                    Category::Capture => "保存原始收发字节",
+                };
+                let control = text_positions(&output, body_label)[0];
+                for tab in Category::ALL {
+                    let navigation = text_positions(&output, tab.label())[0];
+                    assert!(navigation.x < control.x);
+                    assert!(dialog.contains(navigation));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn clicking_a_setting_label_toggles_it_and_search_can_be_cleared_by_selecting_a_category() {
+        let ctx = egui::Context::default();
+        crate::setup_custom_fonts(&ctx);
+        let state = GlobalState::default();
+        let (tx, rx) = flume::unbounded();
+        let mut settings = SettingsModule::new();
+        settings.query = "原始收发字节".to_owned();
+        let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024., 650.));
+        render(&ctx, &mut settings, &state, &tx, window, Vec::new());
+        let output = render(&ctx, &mut settings, &state, &tx, window, Vec::new());
+        let toggle = text_positions(&output, "保存原始收发字节")[0];
+        let serial = text_positions(&output, Category::Serial.label())[0];
+        for position in [toggle, serial] {
+            let events = |pressed| {
+                vec![
+                    egui::Event::PointerMoved(position),
+                    egui::Event::PointerButton {
+                        pos: position,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]
+            };
+            render(&ctx, &mut settings, &state, &tx, window, events(true));
+            render(&ctx, &mut settings, &state, &tx, window, events(false));
+        }
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            AppEvent::UpdateCapturePreferences(preferences) if preferences.raw
+        ));
+        assert_eq!(settings.category, Category::Serial);
+        assert!(settings.query.is_empty());
+    }
+
+    #[test]
+    fn narrow_capture_page_scrolls_to_the_directory_and_retention_notes() {
+        let ctx = egui::Context::default();
+        crate::setup_custom_fonts(&ctx);
+        let mut state = GlobalState::default();
+        state.theme.body_font_size = 18;
+        let (tx, _rx) = flume::unbounded();
+        let mut settings = SettingsModule {
+            category: Category::Capture,
+            ..Default::default()
+        };
+        let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(352., 272.));
+        render(&ctx, &mut settings, &state, &tx, window, Vec::new());
+        let output = render(&ctx, &mut settings, &state, &tx, window, Vec::new());
+        let pointer = text_positions(&output, "保存原始收发字节")[0];
+        let end_note = "每次连接单独建档，达到 64 MiB 或 30 分钟时分段。可用空间低于 256 MiB 时停止保存并提示，已有文件保留。";
+        assert!(text_positions(&output, end_note).is_empty());
+        render(
+            &ctx,
+            &mut settings,
+            &state,
+            &tx,
+            window,
+            vec![
+                egui::Event::PointerMoved(pointer),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0., -800.),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Wheel,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let mut directory_seen = false;
+        for _ in 0..12 {
+            let output = render(&ctx, &mut settings, &state, &tx, window, Vec::new());
+            directory_seen |= !text_positions(&output, "保存目录").is_empty();
+        }
+        let output = render(&ctx, &mut settings, &state, &tx, window, Vec::new());
+        assert!(directory_seen);
+        assert!(!text_positions(&output, end_note).is_empty());
+    }
+
+    fn render(
+        ctx: &egui::Context,
+        settings: &mut SettingsModule,
+        state: &GlobalState,
+        tx: &flume::Sender<AppEvent>,
+        window: egui::Rect,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(window),
+            events,
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| {
+            assert!(!settings.show(ui.ctx(), state, tx));
+        })
+    }
+
+    fn text_positions(output: &egui::FullOutput, text: &str) -> Vec<egui::Pos2> {
+        output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(label) if label.galley.job.text == text => {
+                    let center = (label.galley.rect.translate(label.pos.to_vec2())).center();
+                    shape.clip_rect.contains(center).then_some(center)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn modal_rect(shape: &egui::Shape, theme: &ThemeConfig) -> Option<egui::Rect> {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| modal_rect(shape, theme)),
+            egui::Shape::Rect(rect)
+                if rect.fill == theme.title_bg_color
+                    && rect.corner_radius.nw == theme.panel_radius() =>
+            {
+                Some(rect.rect)
+            }
+            _ => None,
         }
     }
 

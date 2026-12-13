@@ -1,5 +1,5 @@
 use crate::components::{
-    decorations::WindowButton,
+    decorations::{caption_button_rect, WindowButton},
     icons::Icon,
     three_panel::{SplitterLabels, ThreePanelLayout},
 };
@@ -680,12 +680,17 @@ impl eframe::App for MyApp {
                             ),
                         ];
 
+                        let hit_size = (base_btn_radius * 2.0 + btn_spacing - 2.0).min(30.0);
                         for (btn_x, bg_col, icon_col, btn_type) in buttons.iter() {
                             let btn_center = egui::pos2(*btn_x, center_y);
-
-                            let hit_size = (base_btn_radius * 2.0 + btn_spacing - 2.0).min(30.);
-                            let btn_rect =
-                                egui::Rect::from_center_size(btn_center, egui::Vec2::splat(hit_size));
+                            let is_app_button =
+                                matches!(btn_type, WindowButton::Settings | WindowButton::Commands);
+                            let btn_rect = if is_app_button {
+                                egui::Rect::from_center_size(btn_center, egui::Vec2::splat(hit_size))
+                            } else {
+                                caption_button_rect(btn_center, hit_size, painter.pixels_per_point())
+                            };
+                            let btn_center = btn_rect.center();
                             let label = match btn_type {
                                 WindowButton::Commands if self.terminal.commands_open() => "收起常用命令",
                                 WindowButton::Commands => "展开常用命令",
@@ -718,7 +723,7 @@ impl eframe::App for MyApp {
                             } else {
                                 btn_type.icon(is_maximized)
                             };
-                            if matches!(btn_type, WindowButton::Settings | WindowButton::Commands) {
+                            if is_app_button {
                                 let active = if *btn_type == WindowButton::Settings {
                                     self.settings_open
                                 } else {
@@ -745,7 +750,7 @@ impl eframe::App for MyApp {
                             } else {
                                 painter.circle_filled(btn_center, current_btn_radius, fade_color(*bg_col));
                                 painter.circle_stroke(btn_center,current_btn_radius,egui::Stroke::new(BTN_STROKE_WIDTH,fade_color(egui::Color32::from_black_alpha(BTN_STROKE_ALPHA))));
-                                icon.paint(
+                                icon.paint_on_pixel_center(
                                     painter,
                                     btn_center,
                                     current_btn_radius * 1.45,
