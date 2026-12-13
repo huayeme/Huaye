@@ -10,6 +10,20 @@ pub fn line(t: &ThemeConfig) -> Stroke {
     Stroke::new(1.0, t.text_color.gamma_multiply(0.10))
 }
 
+pub fn modal_frame(t: &ThemeConfig) -> egui::Frame {
+    egui::Frame::NONE
+        .fill(t.title_bg_color)
+        .stroke(line(t))
+        .inner_margin(egui::Margin::symmetric(14, 12))
+        .corner_radius(t.panel_radius())
+        .shadow(egui::Shadow {
+            offset: [0, 6],
+            blur: 22,
+            spread: 0,
+            color: t.shadow_color,
+        })
+}
+
 pub fn tool(
     ui: &mut Ui,
     t: &ThemeConfig,

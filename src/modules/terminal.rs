@@ -1,5 +1,6 @@
+use super::command_panel::{CommandAction, CommandPanel};
 use super::terminal_filter::TerminalFilters;
-use super::terminal_log::{log_lines, LogLine, Packet};
+use super::terminal_log::{log_lines, parse_hex, LogLine, Packet};
 use crate::components::three_panel::ThreePanelLayout;
 use crate::components::{controls, icons::Icon};
 use crate::core::config::{DisplayMode, SerialPreferences};
@@ -80,6 +81,7 @@ pub struct Terminal {
     // C区 - 发送区状态
     tx_text: String,
     paused: bool,
+    commands: CommandPanel,
 
     // 后台控制 (每次 toggle_port 重建通道，避免 MPMC 竞态)
     is_open: bool,
@@ -120,6 +122,7 @@ impl Default for Terminal {
 
             tx_text: String::new(),
             paused: false,
+            commands: CommandPanel::default(),
 
             is_open: false,
             is_connecting: false,
@@ -371,67 +374,36 @@ impl Terminal {
     }
 
     fn send_data(&mut self, app_tx: &Sender<AppEvent>) {
-        if !self.is_open || self.tx_text.is_empty() {
-            return;
-        }
-
-        let mut data_to_send = Vec::new();
-
-        match self.tx_display_mode {
-            DisplayMode::Ascii => {
-                data_to_send.extend_from_slice(self.tx_text.as_bytes());
-            }
-            DisplayMode::Hex => {
-                let clean_hex: String = self
-                    .tx_text
-                    .chars()
-                    .filter(|c| !c.is_whitespace())
-                    .collect();
-                if !clean_hex.is_ascii() {
-                    let _ = app_tx.try_send(AppEvent::ToastRequest {
-                        text: "包含无效的HEX字符".to_string(),
-                        is_error: true,
-                    });
-                    return;
-                }
-                if !clean_hex.len().is_multiple_of(2) {
-                    let _ = app_tx.try_send(AppEvent::ToastRequest {
-                        text: "HEX模式下字符数必须为偶数".to_string(),
-                        is_error: true,
-                    });
-                    return;
-                }
-                for i in (0..clean_hex.len()).step_by(2) {
-                    if let Ok(byte) = u8::from_str_radix(&clean_hex[i..i + 2], 16) {
-                        data_to_send.push(byte);
-                    } else {
-                        let _ = app_tx.try_send(AppEvent::ToastRequest {
-                            text: "包含无效的HEX字符".to_string(),
-                            is_error: true,
-                        });
-                        return;
-                    }
-                }
-            }
-        }
-
-        if self.add_crlf {
-            data_to_send.push(b'\r');
-            data_to_send.push(b'\n');
-        }
-
-        if data_to_send.is_empty() {
-            return;
-        }
-        if self
-            .bg_tx
-            .try_send(BackgroundCommand::Send(data_to_send))
-            .is_ok()
-        {
+        if self.send_payload(&self.tx_text, self.tx_display_mode, app_tx) {
             self.tx_text.clear();
-        } else {
-            Self::error(app_tx, "发送失败，请检查串口连接后重试");
         }
+    }
+
+    fn send_payload(&self, content: &str, format: DisplayMode, app_tx: &Sender<AppEvent>) -> bool {
+        if !self.is_open || content.is_empty() {
+            return false;
+        }
+        let mut bytes = match format {
+            DisplayMode::Ascii => content.as_bytes().to_vec(),
+            DisplayMode::Hex => match parse_hex(content) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    Self::error(app_tx, error);
+                    return false;
+                }
+            },
+        };
+        if self.add_crlf {
+            bytes.extend_from_slice(b"\r\n");
+        }
+        if bytes.is_empty() {
+            return false;
+        }
+        if self.bg_tx.try_send(BackgroundCommand::Send(bytes)).is_err() {
+            Self::error(app_tx, "发送失败，请检查串口连接后重试");
+            return false;
+        }
+        true
     }
 
     fn error(tx: &Sender<AppEvent>, msg: &str) {
@@ -453,6 +425,14 @@ impl Terminal {
 
     pub fn on_exit(&self) {
         let _ = self.bg_tx.try_send(BackgroundCommand::Close);
+    }
+
+    pub fn commands_open(&self) -> bool {
+        self.commands.open
+    }
+
+    pub fn toggle_commands(&mut self, tx: &Sender<AppEvent>) {
+        self.commands.toggle(tx);
     }
 
     fn config(&mut self, ui: &mut egui::Ui, t: &ThemeConfig, tx: &Sender<AppEvent>) {
@@ -974,6 +954,60 @@ impl Terminal {
     ) {
         self.refresh_rx_frame(ui.ctx());
         let t = &state.theme;
+        let available = ui.available_rect_before_wrap();
+        let panel = self.commands.rect(available, t.ui_spacing);
+        let compact = panel.is_some_and(|(_, compact)| compact);
+        let mut workbench = available;
+        let mut action = None;
+        if let Some((rect, false)) = panel {
+            workbench.max.x = rect.left() - t.ui_spacing;
+            action = self.commands.show_panel(ui, t, rect, self.is_open);
+        }
+        let dialog_open = self.commands.dialog_open();
+        ui.scope_builder(egui::UiBuilder::new().max_rect(workbench), |ui| {
+            ui.shrink_clip_rect(workbench);
+            if compact || dialog_open {
+                ui.disable();
+            }
+            self.show_workbench(ui, t, tx, layout);
+        });
+        if let Some((rect, true)) = panel {
+            action = self.commands.show_panel(ui, t, rect, self.is_open);
+        }
+        match action {
+            Some(CommandAction::Fill(command)) => {
+                self.tx_text = command.content;
+                self.tx_display_mode = command.format;
+                if compact {
+                    self.commands.open = false;
+                }
+                let _ = tx.try_send(AppEvent::ToastRequest {
+                    text: "已填入发送框".to_owned(),
+                    is_error: false,
+                });
+            }
+            Some(CommandAction::Send(command)) => {
+                self.send_payload(&command.content, command.format, tx);
+            }
+            None => {}
+        }
+        if ui.is_enabled() && self.commands.dialog_open() {
+            ui.painter().rect_filled(
+                available,
+                t.panel_radius(),
+                egui::Color32::from_black_alpha(48),
+            );
+            self.commands.show_dialog(ui.ctx(), t, tx);
+        }
+    }
+
+    fn show_workbench(
+        &mut self,
+        ui: &mut egui::Ui,
+        t: &ThemeConfig,
+        tx: &Sender<AppEvent>,
+        layout: &mut ThreePanelLayout,
+    ) {
         let rects = layout.compute(ui.available_rect_before_wrap(), t.ui_spacing);
         let panel =
             |ui: &mut egui::Ui, rect: egui::Rect, id: &str, body: &mut dyn FnMut(&mut egui::Ui)| {
@@ -1018,6 +1052,27 @@ impl Terminal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_command_uses_serial_queue_and_leaves_draft_alone() {
+        let (app_tx, _) = flume::unbounded();
+        let (commands, rx) = flume::bounded(1);
+        let mut terminal = Terminal {
+            tx_text: "未发送草稿".into(),
+            add_crlf: true,
+            bg_tx: commands,
+            ..Terminal::default()
+        };
+        assert!(!terminal.send_payload("01 FE", DisplayMode::Hex, &app_tx));
+        assert!(rx.is_empty());
+        terminal.is_open = true;
+        assert!(terminal.send_payload("01 FE", DisplayMode::Hex, &app_tx));
+        assert!(
+            matches!(rx.try_recv(), Ok(BackgroundCommand::Send(bytes)) if bytes == [0x01, 0xFE, 13, 10])
+        );
+        assert_eq!(terminal.tx_text, "未发送草稿");
+        assert_eq!(terminal.tx_bytes, 0);
+    }
 
     #[test]
     fn startup_preferences_do_not_open_a_serial_session() {

@@ -662,8 +662,10 @@ impl eframe::App for MyApp {
                         let max_x = close_x - (base_btn_radius * 2.0 + btn_spacing);
                         let min_x = max_x - (base_btn_radius * 2.0 + btn_spacing);
                         let settings_x = min_x - (base_btn_radius * 2.0 + btn_spacing) - 16.;
+                        let commands_x = settings_x - (base_btn_radius * 2.0 + btn_spacing);
                         painter.vline((min_x+settings_x)*0.5,center_y-9.0..=center_y+9.,egui::Stroke::new(1.,text_color.gamma_multiply(0.14)));
                         let buttons = [
+                            (commands_x, theme.btn_set_bg, theme.btn_set_icon, WindowButton::Commands),
                             (
                                 settings_x,
                                 theme.btn_set_bg,
@@ -697,6 +699,8 @@ impl eframe::App for MyApp {
                             let btn_rect =
                                 egui::Rect::from_center_size(btn_center, egui::Vec2::splat(hit_size));
                             let label = match btn_type {
+                                WindowButton::Commands if self.terminal.commands_open() => "收起常用命令",
+                                WindowButton::Commands => "展开常用命令",
                                 WindowButton::Settings => "设置",
                                 WindowButton::Close => "关闭",
                                 WindowButton::Minimize => "最小化",
@@ -721,9 +725,17 @@ impl eframe::App for MyApp {
                                 base_btn_radius * (1.0 + BTN_HOVER_SCALE * hover_scale);
 
                             let focus_radius = theme.control_radius(btn_rect.size());
-                            let icon = btn_type.icon(is_maximized);
-                            if *btn_type == WindowButton::Settings {
-                                let active = self.settings_open;
+                            let icon = if *btn_type == WindowButton::Commands && self.terminal.commands_open() {
+                                Icon::PanelClose
+                            } else {
+                                btn_type.icon(is_maximized)
+                            };
+                            if matches!(btn_type, WindowButton::Settings | WindowButton::Commands) {
+                                let active = if *btn_type == WindowButton::Settings {
+                                    self.settings_open
+                                } else {
+                                    self.terminal.commands_open()
+                                };
                                 let highlight = if active || response.has_focus() {
                                     1.0
                                 } else {
@@ -780,6 +792,9 @@ impl eframe::App for MyApp {
                                     }
                                     WindowButton::Settings => {
                                         self.settings_open = !self.settings_open;
+                                    }
+                                    WindowButton::Commands => {
+                                        self.terminal.toggle_commands(&self.event_tx);
                                     }
                                 }
                             }

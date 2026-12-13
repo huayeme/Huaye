@@ -111,19 +111,7 @@ impl SettingsModule {
         let wide = width >= 530.;
         let modal = egui::Modal::new(egui::Id::unique("settings-modal"))
             .backdrop_color(egui::Color32::TRANSPARENT)
-            .frame(
-                egui::Frame::NONE
-                    .fill(theme.title_bg_color)
-                    .stroke(controls::line(theme))
-                    .inner_margin(egui::Margin::symmetric(14, 12))
-                    .corner_radius(theme.panel_radius())
-                    .shadow(egui::Shadow {
-                        offset: [0, 6],
-                        blur: 22,
-                        spread: 0,
-                        color: theme.shadow_color,
-                    }),
-            )
+            .frame(controls::modal_frame(theme))
             .show(ctx, |ui| {
                 ui.set_width(width);
                 ui.horizontal(|ui| {
