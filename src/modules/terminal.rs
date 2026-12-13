@@ -589,7 +589,7 @@ impl Terminal {
                                 ui.selectable_value(&mut self.selected_port, port.clone(), port);
                             }
                         });
-                    if controls::tool(ui, t, Icon::Refresh, "刷新串口").clicked() {
+                    if controls::tool(ui, t, Icon::Refresh, "刷新串口", None).clicked() {
                         self.refresh_ports();
                         let _ = tx.try_send(AppEvent::ToastRequest {
                             text: format!("检测到 {} 个串口", self.available_ports.len()),
@@ -725,33 +725,78 @@ impl Terminal {
         old != *mode
     }
 
-    fn receive(&mut self, ui: &mut egui::Ui, t: &ThemeConfig) {
+    fn refresh_rx_display(&mut self) {
+        if self.rx_dirty && !self.paused {
+            self.rebuild_rx_cache();
+            self.rx_dirty = false;
+        }
+    }
+
+    fn receive(&mut self, ui: &mut egui::Ui, t: &ThemeConfig, tx: &Sender<AppEvent>) {
         let w = ui.available_width();
         ui.horizontal(|ui| {
-            controls::heading(ui, t, Icon::Wave, "收发记录");
+            if w >= 245. {
+                controls::heading(ui, t, Icon::Wave, "收发记录");
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if w > 220. && controls::tool(ui, t, Icon::Trash, "清空显示").clicked() {
+                if w < 210. {
+                    ui.spacing_mut().item_spacing.x = 3.;
+                }
+                let copy_hint = if self.cached_rx_lines.is_empty() {
+                    "暂无记录可复制"
+                } else {
+                    "复制已显示的记录"
+                };
+                if controls::tool(ui, t, Icon::Trash, "清空收发记录", None).clicked()
+                    && !self.rx_buffer.is_empty()
+                {
                     self.rx_buffer.clear();
                     self.cached_rx_lines.clear();
                     self.rx_dirty = false;
+                    let _ = tx.try_send(AppEvent::ToastRequest {
+                        text: "已清空收发记录".to_owned(),
+                        is_error: false,
+                    });
                 }
-                if w > 310. && controls::tool(ui, t, Icon::Copy, "复制全部记录").clicked() {
+                if controls::tool(ui, t, Icon::Copy, copy_hint, None).clicked()
+                    && !self.cached_rx_lines.is_empty()
+                {
                     ui.ctx().copy_text(self.cached_rx_lines.join("\n"));
+                    let _ = tx.try_send(AppEvent::ToastRequest {
+                        text: "已复制收发记录".to_owned(),
+                        is_error: false,
+                    });
                 }
-                if w > 480. || (self.paused && w > 405.) {
-                    let label = if self.paused {
-                        "继续显示"
-                    } else {
-                        "暂停显示"
-                    };
-                    ui.toggle_value(&mut self.paused, label);
+                let (icon, hint) = if self.paused {
+                    (Icon::Play, "继续显示")
+                } else {
+                    (Icon::Pause, "暂停显示（串口继续接收）")
+                };
+                if controls::tool(ui, t, icon, hint, Some(self.paused)).clicked() {
+                    self.paused = !self.paused;
+                    self.refresh_rx_display();
+                    let _ = tx.try_send(AppEvent::ToastRequest {
+                        text: if self.paused {
+                            "已暂停显示，串口继续接收"
+                        } else {
+                            "已继续显示"
+                        }
+                        .to_owned(),
+                        is_error: false,
+                    });
+                }
+                if w >= 245. {
                     ui.separator();
                 }
-                if Self::mode(ui, t, &mut self.rx_display_mode) {
+                if w >= 144. && Self::mode(ui, t, &mut self.rx_display_mode) {
                     self.rx_dirty = true;
                 }
             });
         });
+        if w < 144. && Self::mode(ui, t, &mut self.rx_display_mode) {
+            self.rx_dirty = true;
+        }
+        self.refresh_rx_display();
         ui.add_space(3.);
         ui.separator();
         ui.add_space(3.);
@@ -933,10 +978,7 @@ impl Terminal {
         tx: &Sender<AppEvent>,
         layout: &mut ThreePanelLayout,
     ) {
-        if self.rx_dirty && !self.paused {
-            self.rebuild_rx_cache();
-            self.rx_dirty = false;
-        }
+        self.refresh_rx_display();
         let t = &state.theme;
         let rects = layout.compute(ui.available_rect_before_wrap(), t.ui_spacing);
         let panel =
@@ -972,7 +1014,7 @@ impl Terminal {
                 .show(ui, |ui| self.config(ui, t, tx));
         });
         layout.handle_a_splitter(ui, &rects, tx);
-        panel(ui, rects.b, "receive", &mut |ui| self.receive(ui, t));
+        panel(ui, rects.b, "receive", &mut |ui| self.receive(ui, t, tx));
         layout.handle_c_splitter(ui, &rects, tx);
         panel(ui, rects.c, "send", &mut |ui| self.send(ui, t, tx));
         layout.allocate(ui, &rects);
@@ -982,6 +1024,48 @@ impl Terminal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pause_freezes_the_display_while_rx_and_tx_are_recorded() {
+        let (app_tx, _) = flume::unbounded();
+        let (events, rx) = flume::bounded(4);
+        let mut terminal = Terminal {
+            bg_rx: rx,
+            ..Terminal::default()
+        };
+
+        events
+            .send(BackgroundEvent::DataReceived(b"before\n".to_vec()))
+            .unwrap();
+        terminal.handle_background_events(&app_tx);
+        terminal.refresh_rx_display();
+        let frozen = terminal.cached_rx_lines.clone();
+
+        terminal.paused = true;
+        events
+            .send(BackgroundEvent::DataReceived(b"after\n".to_vec()))
+            .unwrap();
+        events
+            .send(BackgroundEvent::Sent(b"sent".to_vec()))
+            .unwrap();
+        terminal.handle_background_events(&app_tx);
+        terminal.refresh_rx_display();
+        assert_eq!(terminal.cached_rx_lines, frozen);
+        assert_eq!(terminal.rx_bytes, 13);
+        assert_eq!(terminal.tx_bytes, 4);
+        assert_eq!(terminal.rx_buffer.len(), 3);
+
+        terminal.paused = false;
+        terminal.refresh_rx_display();
+        assert!(terminal
+            .cached_rx_lines
+            .iter()
+            .any(|line| line.contains("after")));
+        assert!(terminal
+            .cached_rx_lines
+            .iter()
+            .any(|line| line.contains("sent")));
+    }
 
     #[test]
     fn send_editor_insets_respect_line_height_and_rounded_corners() {

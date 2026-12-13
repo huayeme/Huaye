@@ -10,11 +10,23 @@ pub fn line(t: &ThemeConfig) -> Stroke {
     Stroke::new(1.0, t.text_color.gamma_multiply(0.10))
 }
 
-pub fn tool(ui: &mut Ui, t: &ThemeConfig, glyph: Icon, hint: &str) -> Response {
+pub fn tool(
+    ui: &mut Ui,
+    t: &ThemeConfig,
+    glyph: Icon,
+    hint: &str,
+    selected: Option<bool>,
+) -> Response {
     let (r, response) = ui.allocate_exact_size(vec2(27., 27.), Sense::click());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), hint));
+    response.widget_info(|| match selected {
+        Some(active) => {
+            egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), active, hint)
+        }
+        None => egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), hint),
+    });
     let radius = t.control_radius(r.size());
-    if response.hovered() {
+    let active = selected == Some(true);
+    if active || response.hovered() {
         ui.painter().rect_filled(r, radius, t.widget_bg_color);
     }
     if response.has_focus() {
@@ -25,7 +37,7 @@ pub fn tool(ui: &mut Ui, t: &ThemeConfig, glyph: Icon, hint: &str) -> Response {
         ui.painter(),
         r.center(),
         17.,
-        if response.hovered() || response.has_focus() {
+        if active || response.hovered() || response.has_focus() {
             t.logo_color
         } else {
             muted(t)

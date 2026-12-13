@@ -33,6 +33,8 @@ svg_icons! {
     Trash => "mingcute/delete.svg",
     Chart => "mingcute/chart-vertical.svg",
     Copy => "mingcute/copy.svg",
+    Pause => "mingcute/pause.svg",
+    Play => "mingcute/play.svg",
     Cpu => "mingcute/chip.svg",
     Memory => "mingcute/memory-stick.svg",
     Close => "mingcute/close.svg",
