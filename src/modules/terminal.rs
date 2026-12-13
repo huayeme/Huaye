@@ -1,5 +1,6 @@
 use crate::components::three_panel::ThreePanelLayout;
 use crate::components::{controls, icons::Icon};
+use crate::core::config::{DisplayMode, SerialPreferences};
 use crate::core::data_pipeline::RingBuffer;
 use crate::core::events::AppEvent;
 use crate::core::state::GlobalState;
@@ -26,12 +27,6 @@ fn send_text_bounds(frame: egui::Rect, radius: u8, line_height: f32) -> egui::Re
         text.max.y = text.top() + rows * line_height;
     }
     text
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DisplayMode {
-    Ascii,
-    Hex,
 }
 
 enum BackgroundCommand {
@@ -131,8 +126,15 @@ impl Default for Terminal {
 }
 
 impl Terminal {
-    pub fn new() -> Self {
-        let mut terminal = Self::default();
+    pub fn new(preferences: SerialPreferences) -> Self {
+        let mut terminal = Self {
+            rx_display_mode: preferences.receive_format,
+            tx_display_mode: preferences.send_format,
+            show_timestamp: preferences.show_timestamp,
+            is_auto_scroll: preferences.auto_scroll,
+            add_crlf: preferences.append_crlf,
+            ..Self::default()
+        };
         terminal.refresh_ports();
         terminal
     }
@@ -914,7 +916,7 @@ impl Terminal {
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             let id = ui.make_persistent_id("tx_text");
-                            if ui.memory(|m| m.has_focus(id)) {
+                            if ui.is_enabled() && ui.memory(|m| m.has_focus(id)) {
                                 enter = ui.input_mut(|i| {
                                     i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter)
                                 });
@@ -1024,6 +1026,20 @@ impl Terminal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_preferences_do_not_open_a_serial_session() {
+        let terminal = Terminal::new(SerialPreferences {
+            receive_format: DisplayMode::Hex,
+            show_timestamp: true,
+            auto_scroll: false,
+            append_crlf: true,
+            ..SerialPreferences::default()
+        });
+        assert_eq!(terminal.rx_display_mode, DisplayMode::Hex);
+        assert!(terminal.show_timestamp && terminal.add_crlf && !terminal.is_auto_scroll);
+        assert!(!terminal.is_open && !terminal.is_connecting && terminal.tx_text.is_empty());
+    }
 
     #[test]
     fn pause_freezes_the_display_while_rx_and_tx_are_recorded() {

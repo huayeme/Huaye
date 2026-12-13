@@ -5,6 +5,7 @@ pub struct GlobalState {
     pub version: String,
     pub theme: ThemeConfig,
     pub drag_transparent_enabled: bool,
+    pub serial_preferences: SerialPreferences,
 }
 
 impl Default for GlobalState {
@@ -13,6 +14,7 @@ impl Default for GlobalState {
             version: format!("{} (Modular)", env!("CARGO_PKG_VERSION")),
             theme: ThemeConfig::default(),
             drag_transparent_enabled: true,
+            serial_preferences: SerialPreferences::default(),
         }
     }
 }
@@ -39,3 +41,4 @@ mod tests {
         assert_eq!(state.version, "1.0.0");
     }
 }
+use crate::core::config::SerialPreferences;

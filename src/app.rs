@@ -53,6 +53,7 @@ impl MyApp {
         let state = GlobalState {
             theme: config.theme.clone(),
             drag_transparent_enabled: config.drag_transparent_enabled,
+            serial_preferences: config.serial_preferences,
             ..Default::default()
         };
 
@@ -65,7 +66,7 @@ impl MyApp {
         let sysinfo_stop = Arc::new(AtomicBool::new(false));
 
         Self {
-            terminal: Terminal::new(),
+            terminal: Terminal::new(state.serial_preferences),
             terminal_layout: ThreePanelLayout::new(
                 0.25,
                 0.20,
@@ -155,6 +156,10 @@ impl MyApp {
                 self.mark_config_dirty();
                 tracing::debug!(action = "drag_transparent_changed", enabled = enabled,);
             }
+            AppEvent::UpdateSerialPreferences(preferences) => {
+                self.state.serial_preferences = preferences;
+                self.mark_config_dirty();
+            }
             AppEvent::ToastRequest { text, is_error } => {
                 tracing::debug!(
                     action = "toast_request",
@@ -200,6 +205,7 @@ impl MyApp {
                 let config = crate::core::config::AppConfig {
                     theme: self.state.theme.clone(),
                     drag_transparent_enabled: self.state.drag_transparent_enabled,
+                    serial_preferences: self.state.serial_preferences,
                 };
                 let tx = self.event_tx.clone();
                 let saving = self.config_saving.clone();
@@ -275,6 +281,7 @@ impl eframe::App for MyApp {
         let current_time = ctx.input(|i| i.time);
 
         self.terminal.handle_background_events(&self.event_tx);
+        self.settings.poll_theme(&self.event_tx);
 
         // 1. 处理通知消息过期
         self.toasts.retain(|t| {
@@ -978,18 +985,17 @@ impl eframe::App for MyApp {
                         egui::UiBuilder::new().max_rect(safe_content_rect),
                         |sandbox_ui| {
                             sandbox_ui.set_clip_rect(safe_content_rect);
+                            if self.settings_open {
+                                sandbox_ui.disable();
+                            }
                             sandbox_ui.set_opacity(ui_alpha_factor);
 
-                            if self.settings_open {
-                                self.settings.show_content(sandbox_ui, &self.state, &self.event_tx);
-                            } else {
-                                self.terminal.show_content(
-                                    sandbox_ui,
-                                    &self.state,
-                                    &self.event_tx,
-                                    &mut self.terminal_layout,
-                                );
-                            }
+                            self.terminal.show_content(
+                                sandbox_ui,
+                                &self.state,
+                                &self.event_tx,
+                                &mut self.terminal_layout,
+                            );
                         },
                     );
                 }
@@ -1017,6 +1023,18 @@ impl eframe::App for MyApp {
                             );
                         },
                     );
+                }
+
+                if self.settings_open && ui_alpha_factor > UI_FADE_THRESHOLD {
+                    ui.painter().rect_filled(
+                        absolute_window_rect,
+                        actual_corner_radius_u8,
+                        fade_color(egui::Color32::from_black_alpha(57)),
+                    );
+                    if self.settings.show(ctx, &self.state, &self.event_tx) {
+                        self.settings_open = false;
+                        ctx.request_repaint();
+                    }
                 }
 
                 // 全局提示
@@ -1162,6 +1180,7 @@ impl eframe::App for MyApp {
             let config = crate::core::config::AppConfig {
                 theme: self.state.theme.clone(),
                 drag_transparent_enabled: self.state.drag_transparent_enabled,
+                serial_preferences: self.state.serial_preferences,
             };
             if let Err(msg) = config.save() {
                 tracing::error!(action = "config_save_on_exit_failed", message = %msg);

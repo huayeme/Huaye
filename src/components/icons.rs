@@ -42,13 +42,11 @@ svg_icons! {
     RestoreWindow => "mingcute/fullscreen-exit-2.svg",
     Minimize => "mingcute/minimize.svg",
     Settings => "mingcute/settings-3.svg",
+    Search => "mingcute/search.svg",
     ChevronDown => "mingcute/down-small.svg",
     ChevronUp => "mingcute/up-small.svg",
     Success => "mingcute/check-circle.svg",
     Warning => "mingcute/alert.svg",
-    Palette => "mingcute/palette-2.svg",
-    Move => "mingcute/move.svg",
-    Reset => "mingcute/history-anticlockwise.svg",
 }
 
 impl Icon {

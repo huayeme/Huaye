@@ -4,12 +4,42 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DisplayMode {
+    #[default]
+    Ascii,
+    Hex,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SerialPreferences {
+    pub receive_format: DisplayMode,
+    pub send_format: DisplayMode,
+    pub show_timestamp: bool,
+    pub auto_scroll: bool,
+    pub append_crlf: bool,
+}
+
+impl Default for SerialPreferences {
+    fn default() -> Self {
+        Self {
+            receive_format: DisplayMode::Ascii,
+            send_format: DisplayMode::Ascii,
+            show_timestamp: false,
+            auto_scroll: true,
+            append_crlf: false,
+        }
+    }
+}
+
 /// 全局应用配置
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub theme: ThemeConfig,
     pub drag_transparent_enabled: bool,
+    pub serial_preferences: SerialPreferences,
 }
 
 impl Default for AppConfig {
@@ -17,6 +47,7 @@ impl Default for AppConfig {
         Self {
             theme: ThemeConfig::default(),
             drag_transparent_enabled: true,
+            serial_preferences: SerialPreferences::default(),
         }
     }
 }
@@ -91,6 +122,30 @@ mod tests {
     }
 
     #[test]
+    fn serial_preferences_round_trip_and_old_configs_supply_defaults() {
+        let previous =
+            AppConfig::from_saved_json(r#"{ "drag_transparent_enabled": false }"#).unwrap();
+        assert_eq!(previous.serial_preferences, SerialPreferences::default());
+        let options = SerialPreferences {
+            receive_format: DisplayMode::Hex,
+            show_timestamp: true,
+            append_crlf: true,
+            ..SerialPreferences::default()
+        };
+        let json = serde_json::to_string(&AppConfig {
+            serial_preferences: options,
+            ..previous
+        })
+        .unwrap();
+        assert_eq!(
+            AppConfig::from_saved_json(&json)
+                .unwrap()
+                .serial_preferences,
+            options
+        );
+    }
+
+    #[test]
     fn saved_stock_radii_use_current_defaults_without_resetting_window_behavior() {
         for (ui_rounding, corner_proportion) in [(12, 0.60), (20, 0.92)] {
             let old = AppConfig {
@@ -100,6 +155,7 @@ mod tests {
                     ..ThemeConfig::default()
                 },
                 drag_transparent_enabled: false,
+                ..AppConfig::default()
             };
             let json = serde_json::to_string(&old).unwrap();
             let saved = AppConfig::from_saved_json(&json).unwrap();

@@ -8,9 +8,16 @@ pub enum AppEvent {
     LogMessage(String),
     UpdateTheme(ThemeConfig),
     UpdateDragTransparent(bool),
-    ToastRequest { text: String, is_error: bool },
+    UpdateSerialPreferences(SerialPreferences),
+    ToastRequest {
+        text: String,
+        is_error: bool,
+    },
     FatalError(String),
-    SysInfoUpdate { cpu_usage: f32, mem_usage: u64 },
+    SysInfoUpdate {
+        cpu_usage: f32,
+        mem_usage: u64,
+    },
     #[allow(dead_code)]
     DataReady,
 }
@@ -95,6 +102,7 @@ mod tests {
             AppEvent::LogMessage("test".to_string()),
             AppEvent::UpdateTheme(ThemeConfig::default()),
             AppEvent::UpdateDragTransparent(true),
+            AppEvent::UpdateSerialPreferences(SerialPreferences::default()),
             AppEvent::ToastRequest {
                 text: "test".to_string(),
                 is_error: false,
@@ -106,6 +114,7 @@ mod tests {
             },
             AppEvent::DataReady,
         ];
-        assert_eq!(events.len(), 7);
+        assert_eq!(events.len(), 8);
     }
 }
+use crate::core::config::SerialPreferences;
