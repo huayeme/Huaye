@@ -20,6 +20,7 @@ tokio = { version = "1.54.2", features = ["full"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 regex-automata = "0.4.19"
+memchr = "2.8.4"
 chrono = "0.4.46"
 tracing-appender = "0.2.5"
 sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
@@ -27,6 +28,9 @@ serialport = "4.10.1"
 
 [target.'cfg(windows)'.dependencies]
 winit = { version = "0.30.13", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
 
 [build-dependencies]
 winres = "0.1.12"

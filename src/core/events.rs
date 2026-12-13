@@ -1,3 +1,4 @@
+use crate::core::config::{CapturePreferences, SerialPreferences};
 use crate::core::theme::ThemeConfig;
 use std::sync::OnceLock;
 
@@ -9,6 +10,7 @@ pub enum AppEvent {
     UpdateTheme(ThemeConfig),
     UpdateDragTransparent(bool),
     UpdateSerialPreferences(SerialPreferences),
+    UpdateCapturePreferences(CapturePreferences),
     ToastRequest {
         text: String,
         is_error: bool,
@@ -103,6 +105,7 @@ mod tests {
             AppEvent::UpdateTheme(ThemeConfig::default()),
             AppEvent::UpdateDragTransparent(true),
             AppEvent::UpdateSerialPreferences(SerialPreferences::default()),
+            AppEvent::UpdateCapturePreferences(CapturePreferences::default()),
             AppEvent::ToastRequest {
                 text: "test".to_string(),
                 is_error: false,
@@ -114,7 +117,6 @@ mod tests {
             },
             AppEvent::DataReady,
         ];
-        assert_eq!(events.len(), 8);
+        assert_eq!(events.len(), 9);
     }
 }
-use crate::core::config::SerialPreferences;

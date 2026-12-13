@@ -1,8 +1,10 @@
 use crate::core::theme::ThemeConfig;
 use serde::{Deserialize, Serialize};
 use std::env;
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DisplayMode {
@@ -33,6 +35,39 @@ impl Default for SerialPreferences {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CapturePreferences {
+    pub raw: bool,
+    pub readable: bool,
+    pub directory: String,
+}
+
+impl CapturePreferences {
+    pub fn enabled(&self) -> bool {
+        self.raw || self.readable
+    }
+
+    pub fn directory_path(&self) -> PathBuf {
+        let path = self.directory.trim();
+        let path = path
+            .strip_prefix('"')
+            .and_then(|path| path.strip_suffix('"'))
+            .unwrap_or(path);
+        program_directory().join(if path.is_empty() { "captures" } else { path })
+    }
+}
+
+fn program_directory() -> PathBuf {
+    env::current_exe()
+        .ok()
+        .as_deref()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .or_else(|| env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
 /// 全局应用配置
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -40,6 +75,7 @@ pub struct AppConfig {
     pub theme: ThemeConfig,
     pub drag_transparent_enabled: bool,
     pub serial_preferences: SerialPreferences,
+    pub capture_preferences: CapturePreferences,
 }
 
 impl Default for AppConfig {
@@ -48,6 +84,7 @@ impl Default for AppConfig {
             theme: ThemeConfig::default(),
             drag_transparent_enabled: true,
             serial_preferences: SerialPreferences::default(),
+            capture_preferences: CapturePreferences::default(),
         }
     }
 }
@@ -55,16 +92,7 @@ impl Default for AppConfig {
 impl AppConfig {
     /// 获取绿色配置文件的路径 (存放在当前 exe 目录下)
     fn get_config_path() -> PathBuf {
-        let target_dir = if let Ok(exe_path) = env::current_exe() {
-            exe_path
-                .parent()
-                .unwrap_or(std::path::Path::new("."))
-                .to_path_buf()
-        } else {
-            env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-        };
-
-        target_dir.join("huaye_config.json")
+        program_directory().join("huaye_config.json")
     }
 
     /// 启动时加载配置
@@ -98,12 +126,65 @@ impl AppConfig {
 
     /// 保存配置到本地，返回错误信息（如有）
     pub fn save(&self) -> Result<(), String> {
-        let path = Self::get_config_path();
+        self.save_to(&Self::get_config_path())
+    }
+
+    fn save_to(&self, path: &Path) -> Result<(), String> {
         let json =
             serde_json::to_string_pretty(self).map_err(|e| format!("配置序列化失败: {}", e))?;
-        fs::write(&path, json).map_err(|e| format!("配置写入失败: {}", e))?;
-        Ok(())
+        replace_config(path, json.as_bytes()).map_err(|e| format!("配置写入失败: {e}"))
     }
+}
+
+fn replace_config(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let (target, permissions) = match fs::symlink_metadata(path) {
+        Ok(_) => {
+            // Preserve an existing symlink by replacing the resolved file in its
+            // own directory. A dangling link is reported without replacing it.
+            let target = fs::canonicalize(path)?;
+            let current = OpenOptions::new().write(true).open(&target)?;
+            let permissions = current.metadata()?.permissions();
+            if permissions.readonly() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "配置文件为只读",
+                ));
+            }
+            (target, Some(permissions))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (path.to_path_buf(), None),
+        Err(error) => return Err(error),
+    };
+    static NEXT_TEMPORARY: AtomicU64 = AtomicU64::new(0);
+    let (temporary, mut file) = loop {
+        let suffix = NEXT_TEMPORARY.fetch_add(1, Ordering::Relaxed);
+        let temporary = target.with_file_name(format!(
+            ".huaye-config-{}-{suffix}.pending",
+            std::process::id()
+        ));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+        {
+            Ok(file) => break (temporary, file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    };
+    let written = (|| {
+        if let Some(permissions) = permissions {
+            file.set_permissions(permissions)?;
+        }
+        file.write_all(bytes)?;
+        file.sync_all()
+    })();
+    drop(file);
+    let result = written.and_then(|()| fs::rename(&temporary, &target));
+    if result.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -143,6 +224,55 @@ mod tests {
                 .serial_preferences,
             options
         );
+    }
+
+    #[test]
+    fn capture_preferences_default_off_and_round_trip_independently() {
+        let previous =
+            AppConfig::from_saved_json(r#"{ "drag_transparent_enabled": false }"#).unwrap();
+        assert_eq!(previous.capture_preferences, CapturePreferences::default());
+        assert!(!previous.capture_preferences.enabled());
+
+        let previous =
+            AppConfig::from_saved_json(r#"{ "capture_preferences": {"readable": true}}"#).unwrap();
+        assert!(previous.capture_preferences.readable);
+        assert!(!previous.capture_preferences.raw);
+        assert!(previous.capture_preferences.directory.is_empty());
+
+        let preferences = CapturePreferences {
+            raw: true,
+            readable: false,
+            directory: "串口归档".to_owned(),
+        };
+        let json = serde_json::to_string(&AppConfig {
+            capture_preferences: preferences.clone(),
+            ..AppConfig::default()
+        })
+        .unwrap();
+        assert_eq!(
+            AppConfig::from_saved_json(&json)
+                .unwrap()
+                .capture_preferences,
+            preferences,
+        );
+    }
+
+    #[test]
+    fn capture_directory_accepts_pasted_absolute_and_portable_relative_paths() {
+        let mut preferences = CapturePreferences::default();
+        assert_eq!(
+            preferences.directory_path(),
+            program_directory().join("captures")
+        );
+        preferences.directory = "保存记录".into();
+        assert_eq!(
+            preferences.directory_path(),
+            program_directory().join("保存记录")
+        );
+
+        let absolute = std::env::temp_dir().join("花也 串口");
+        preferences.directory = format!("  \"{}\"  ", absolute.display());
+        assert_eq!(preferences.directory_path(), absolute);
     }
 
     #[test]
@@ -193,22 +323,55 @@ mod tests {
     }
 
     #[test]
-    fn test_save_and_load_roundtrip() {
-        let tmp_dir = std::env::temp_dir().join("huaye_test_config");
-        let _ = fs::create_dir_all(&tmp_dir);
-        let tmp_path = tmp_dir.join("huaye_config.json");
-
+    fn saving_capture_settings_replaces_existing_config_and_leaves_no_pending_file() {
+        let tmp_path = config_test_path("replace");
         let mut config = AppConfig::default();
-        config.theme.name = "TestTheme".to_string();
+        config.save_to(&tmp_path).unwrap();
+        config.theme.name = "TestTheme".into();
+        config.capture_preferences = CapturePreferences {
+            raw: true,
+            readable: true,
+            directory: "串口归档".into(),
+        };
+        config.save_to(&tmp_path).unwrap();
 
-        let json = serde_json::to_string_pretty(&config).unwrap();
-        fs::write(&tmp_path, &json).unwrap();
-
-        let content = fs::read_to_string(&tmp_path).unwrap();
-        let loaded: AppConfig = serde_json::from_str(&content).unwrap();
+        let loaded = AppConfig::from_saved_json(&fs::read_to_string(&tmp_path).unwrap()).unwrap();
         assert_eq!(loaded.theme.name, "TestTheme");
+        assert_eq!(loaded.capture_preferences, config.capture_preferences);
+        remove_config_test_path(&tmp_path);
+    }
 
-        let _ = fs::remove_file(&tmp_path);
-        let _ = fs::remove_dir(&tmp_dir);
+    #[test]
+    fn failed_save_preserves_previous_capture_settings() {
+        let tmp_path = config_test_path("read-only");
+        let mut config = AppConfig::default();
+        config.capture_preferences.raw = true;
+        config.save_to(&tmp_path).unwrap();
+        let before = fs::read(&tmp_path).unwrap();
+        let permissions = fs::metadata(&tmp_path).unwrap().permissions();
+        let mut readonly = permissions.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&tmp_path, readonly).unwrap();
+        config.capture_preferences.raw = false;
+        config.capture_preferences.readable = true;
+        assert!(config.save_to(&tmp_path).is_err());
+        assert_eq!(fs::read(&tmp_path).unwrap(), before);
+        fs::set_permissions(&tmp_path, permissions).unwrap();
+        remove_config_test_path(&tmp_path);
+    }
+
+    fn config_test_path(test: &str) -> PathBuf {
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/config-tests")
+            .join(format!("{test}-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        directory.join("huaye_config.json")
+    }
+
+    fn remove_config_test_path(path: &Path) {
+        let directory = path.parent().unwrap();
+        assert_eq!(fs::read_dir(directory).unwrap().count(), 1);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(directory).unwrap();
     }
 }

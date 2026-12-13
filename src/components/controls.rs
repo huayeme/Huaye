@@ -161,8 +161,8 @@ pub fn status(ui: &Ui, t: &ThemeConfig, r: Rect, hint: &str, cpu: f32, mem: u64)
         StrokeKind::Inside,
     );
     let color = match hint {
-        "正在通信" => t.btn_max_bg,
-        "正在连接..." => t.btn_min_bg,
+        "正在通信" | "正在通信 · 自动保存中" => t.btn_max_bg,
+        "正在连接..." | "正在关闭..." => t.btn_min_bg,
         _ => t.scrollbar_color,
     };
     painter.circle_filled(pos2(r.left() + 16., cy), 3.7, color);

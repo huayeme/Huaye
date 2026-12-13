@@ -1,3 +1,4 @@
+use crate::core::config::{CapturePreferences, SerialPreferences};
 use crate::core::theme::ThemeConfig;
 
 #[allow(dead_code)]
@@ -6,6 +7,7 @@ pub struct GlobalState {
     pub theme: ThemeConfig,
     pub drag_transparent_enabled: bool,
     pub serial_preferences: SerialPreferences,
+    pub capture_preferences: CapturePreferences,
 }
 
 impl Default for GlobalState {
@@ -15,6 +17,7 @@ impl Default for GlobalState {
             theme: ThemeConfig::default(),
             drag_transparent_enabled: true,
             serial_preferences: SerialPreferences::default(),
+            capture_preferences: CapturePreferences::default(),
         }
     }
 }
@@ -41,4 +44,3 @@ mod tests {
         assert_eq!(state.version, "1.0.0");
     }
 }
-use crate::core::config::SerialPreferences;

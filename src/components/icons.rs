@@ -117,7 +117,10 @@ mod tests {
             for size in [12, 48] {
                 let image = icon.rasterize(size);
                 assert_eq!(image.resolution(), [size as usize; 2], "{icon:?}");
-                assert!(image.pixels().iter().any(|color| color.a() > 120), "{icon:?}");
+                assert!(
+                    image.pixels().iter().any(|color| color.a() > 120),
+                    "{icon:?}"
+                );
                 assert_eq!(image.pixels()[0].a(), 0, "{icon:?}");
             }
         }

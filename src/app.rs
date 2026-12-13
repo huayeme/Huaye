@@ -3,6 +3,7 @@ use crate::components::{
     icons::Icon,
     three_panel::{SplitterLabels, ThreePanelLayout},
 };
+use crate::core::config::AppConfig;
 use crate::core::events::AppEvent;
 use crate::core::state::GlobalState;
 use crate::core::theme::*;
@@ -10,7 +11,11 @@ use crate::modules::{settings::SettingsModule, terminal::Terminal};
 use eframe::egui;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 use sysinfo::{Pid, System};
+
+mod config_save;
+use config_save::{ConfigSaver, ExitSaveError};
 
 pub struct ToastMessage {
     pub text: String,
@@ -35,9 +40,7 @@ pub struct MyApp {
     startup_frame_count: u8,
     last_theme: ThemeConfig,
     is_dragging_window: bool,
-    config_dirty: bool,
-    config_dirty_since: Option<std::time::Instant>,
-    config_saving: Arc<AtomicBool>,
+    config_saver: ConfigSaver,
     sysinfo_handle: Option<std::thread::JoinHandle<()>>,
     toasts: Vec<ToastMessage>,
     window_min_x_toast_shown: bool,
@@ -48,12 +51,13 @@ pub struct MyApp {
 
 impl MyApp {
     pub fn new(event_rx: flume::Receiver<AppEvent>) -> Self {
-        let config = crate::core::config::AppConfig::load();
+        let config = AppConfig::load();
 
         let state = GlobalState {
             theme: config.theme.clone(),
             drag_transparent_enabled: config.drag_transparent_enabled,
             serial_preferences: config.serial_preferences,
+            capture_preferences: config.capture_preferences,
             ..Default::default()
         };
 
@@ -64,9 +68,11 @@ impl MyApp {
             .clone();
 
         let sysinfo_stop = Arc::new(AtomicBool::new(false));
+        let mut terminal = Terminal::new(state.serial_preferences);
+        terminal.set_capture_preferences(state.capture_preferences.clone());
 
         Self {
-            terminal: Terminal::new(state.serial_preferences),
+            terminal,
             terminal_layout: ThreePanelLayout::new(
                 0.25,
                 0.20,
@@ -95,9 +101,7 @@ impl MyApp {
             init_frames: 0,
             startup_frame_count: 0,
             is_dragging_window: false,
-            config_dirty: false,
-            config_dirty_since: None,
-            config_saving: Arc::new(AtomicBool::new(false)),
+            config_saver: ConfigSaver::default(),
             sysinfo_handle: None, // 延迟到首次 update() 启动，需要 egui::Context 触发 repaint
             toasts: Vec::new(),
             window_min_x_toast_shown: false,
@@ -160,6 +164,11 @@ impl MyApp {
                 self.state.serial_preferences = preferences;
                 self.mark_config_dirty();
             }
+            AppEvent::UpdateCapturePreferences(preferences) => {
+                self.terminal.set_capture_preferences(preferences.clone());
+                self.state.capture_preferences = preferences;
+                self.mark_config_dirty();
+            }
             AppEvent::ToastRequest { text, is_error } => {
                 tracing::debug!(
                     action = "toast_request",
@@ -187,42 +196,16 @@ impl MyApp {
     }
 
     fn mark_config_dirty(&mut self) {
-        self.config_dirty = true;
-        if self.config_dirty_since.is_none() {
-            self.config_dirty_since = Some(std::time::Instant::now());
-        }
+        self.config_saver.mark_dirty(Instant::now());
     }
+}
 
-    fn flush_config_if_ready(&mut self) {
-        if !self.config_dirty {
-            return;
-        }
-        if self.config_saving.load(Ordering::Relaxed) {
-            return;
-        }
-        if let Some(since) = self.config_dirty_since {
-            if since.elapsed() >= std::time::Duration::from_millis(500) {
-                let config = crate::core::config::AppConfig {
-                    theme: self.state.theme.clone(),
-                    drag_transparent_enabled: self.state.drag_transparent_enabled,
-                    serial_preferences: self.state.serial_preferences,
-                };
-                let tx = self.event_tx.clone();
-                let saving = self.config_saving.clone();
-                saving.store(true, Ordering::Relaxed);
-                std::thread::spawn(move || {
-                    if let Err(msg) = config.save() {
-                        let _ = tx.try_send(AppEvent::ToastRequest {
-                            text: msg,
-                            is_error: true,
-                        });
-                    }
-                    saving.store(false, Ordering::Relaxed);
-                });
-                self.config_dirty = false;
-                self.config_dirty_since = None;
-            }
-        }
+fn config_snapshot(state: &GlobalState) -> AppConfig {
+    AppConfig {
+        theme: state.theme.clone(),
+        drag_transparent_enabled: state.drag_transparent_enabled,
+        serial_preferences: state.serial_preferences,
+        capture_preferences: state.capture_preferences.clone(),
     }
 }
 
@@ -308,8 +291,13 @@ impl eframe::App for MyApp {
         // 如果消费完毕且由于没有时间耗尽被打断，不需要强制 request_repaint。
         // 因为 eframe 会自动等待新的事件或输入，避免 CPU 满载。
 
-        // Debounce 配置保存：停止操作 500ms 后才真正写盘
-        self.flush_config_if_ready();
+        if let Some(message) = self
+            .config_saver
+            .update(ctx, || config_snapshot(&self.state))
+        {
+            tracing::warn!(action = "config_save_failed", message = %message);
+            self.show_toast(message, true, current_time);
+        }
 
         // 隐藏窗口时 eframe 只调用 logic，启动时在这里完成定位和显示。
         if self.init_frames < 2 {
@@ -1176,32 +1164,29 @@ impl eframe::App for MyApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.sysinfo_stop.store(true, Ordering::Relaxed);
+
+        // 最后一帧的设置消息可能还未由 logic 消费。
+        while let Ok(event) = self.event_rx.try_recv() {
+            self.handle_event(event, 0.0);
+        }
+
+        self.terminal.on_exit();
+        let saver = std::mem::take(&mut self.config_saver);
+        let config = config_snapshot(&self.state);
+        match saver.finish(move || config.save()) {
+            Ok(()) => {}
+            Err(ExitSaveError::TimedOut) => tracing::warn!(
+                action = "config_save_on_exit_timed_out",
+                "等待配置保存超时，最新设置可能尚未写入磁盘"
+            ),
+            Err(ExitSaveError::WriteFailed(message)) => {
+                tracing::error!(action = "config_save_on_exit_failed", message = %message);
+            }
+        }
+
         if let Some(handle) = self.sysinfo_handle.take() {
             let _ = handle.join();
         }
-
-        // 等待进行中的异步保存完成，避免与下面的同步写产生文件写冲突
-        let start_wait = std::time::Instant::now();
-        while self.config_saving.load(Ordering::Relaxed) {
-            if start_wait.elapsed() > std::time::Duration::from_secs(2) {
-                tracing::warn!("等待配置保存超时，强行退出");
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-
-        // 退出前强制写入未保存的配置（退出时同步写，确保不丢失）
-        if self.config_dirty {
-            let config = crate::core::config::AppConfig {
-                theme: self.state.theme.clone(),
-                drag_transparent_enabled: self.state.drag_transparent_enabled,
-                serial_preferences: self.state.serial_preferences,
-            };
-            if let Err(msg) = config.save() {
-                tracing::error!(action = "config_save_on_exit_failed", message = %msg);
-            }
-        }
-        self.terminal.on_exit();
     }
 }
 

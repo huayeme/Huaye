@@ -254,7 +254,7 @@ impl CommandPanel {
                                         ui.selectable_value(
                                             &mut draft.format,
                                             DisplayMode::Ascii,
-                                            "ASCII",
+                                            "UTF-8",
                                         );
                                         ui.selectable_value(
                                             &mut draft.format,
@@ -269,7 +269,7 @@ impl CommandPanel {
                                     .hint_text(if draft.format == DisplayMode::Hex {
                                         "例如 01 03 FF"
                                     } else {
-                                        "输入要发送的内容"
+                                        "输入要发送的 UTF-8 文本"
                                     })
                                     .desired_width(f32::INFINITY)
                                     .desired_rows(5),
@@ -353,7 +353,7 @@ fn validate(command: &StoredCommand) -> Result<(), String> {
 
 fn format_label(format: DisplayMode) -> &'static str {
     match format {
-        DisplayMode::Ascii => "ASCII",
+        DisplayMode::Ascii => "UTF-8",
         DisplayMode::Hex => "HEX",
     }
 }

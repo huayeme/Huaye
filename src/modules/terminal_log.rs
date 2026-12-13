@@ -1,77 +1,192 @@
 use crate::core::config::DisplayMode;
 use chrono::{DateTime, Local};
+use memchr::{memchr2, memchr_iter};
+use std::cell::OnceCell;
+use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::ops::Range;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-pub(super) type Packet = (DateTime<Local>, Vec<u8>, bool);
+const MAX_FRAGMENT_BYTES: usize = 1024;
+const MAX_DISPLAY_ROWS: usize = 20_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) struct RecordId {
+    packet: u64,
+    offset: usize,
+}
+
+pub(super) struct PacketData {
+    id: u64,
+    time: DateTime<Local>,
+    bytes: Vec<u8>,
+    sent: bool,
+    rx_line_feeds: usize,
+}
+
+pub(super) enum Packet {
+    Data(PacketData),
+    SessionBoundary,
+}
+
+impl Packet {
+    pub(super) fn data(time: DateTime<Local>, bytes: Vec<u8>, sent: bool) -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let rx_line_feeds = if sent {
+            0
+        } else {
+            memchr_iter(b'\n', &bytes).count()
+        };
+        Self::Data(PacketData {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            time,
+            bytes,
+            sent,
+            rx_line_feeds,
+        })
+    }
+}
+
+struct LogRecord {
+    id: RecordId,
+    bytes: Vec<u8>,
+}
 
 pub(super) struct LogLine {
-    pub(super) bytes: Vec<u8>,
-    pub(super) prefix_len: usize,
+    pub(super) id: RecordId,
     pub(super) sent: bool,
     pub(super) text: String,
+    prefix_len: usize,
+    record: Rc<OnceCell<LogRecord>>,
+    display_bytes: Range<usize>,
     mode: DisplayMode,
 }
 
+struct RawRow {
+    id: RecordId,
+    time: DateTime<Local>,
+    sent: bool,
+    record: Rc<OnceCell<LogRecord>>,
+    bytes: Range<usize>,
+}
+
 impl LogLine {
-    fn new(
-        bytes: Vec<u8>,
-        time: &DateTime<Local>,
-        sent: bool,
-        mode: DisplayMode,
-        timestamp: bool,
-    ) -> Self {
+    fn new(row: RawRow, mode: DisplayMode, timestamp: bool) -> Self {
         let mut text = String::new();
         if timestamp {
-            let _ = write!(text, "[{}] ", time.format("%H:%M:%S.%3f"));
+            let _ = write!(text, "[{}] ", row.time.format("%H:%M:%S.%3f"));
         }
-        if sent {
+        if row.sent {
             text.push_str(">>> ");
         }
         let prefix_len = text.len();
-        match mode {
+        let bytes = &row
+            .record
+            .get()
+            .expect("records are finalized before rendering")
+            .bytes;
+        let display_bytes = match mode {
             DisplayMode::Ascii => {
-                let payload = String::from_utf8_lossy(&bytes);
-                text.push_str(payload.trim_end_matches(['\r', '\n']));
+                let payload = line_payload(bytes);
+                let start = utf8_boundary(payload, row.bytes.start.min(payload.len()));
+                let end = utf8_boundary(payload, row.bytes.end.min(payload.len()));
+                text.push_str(&String::from_utf8_lossy(&payload[start..end]));
+                start..end
             }
             DisplayMode::Hex => {
-                let mut bytes = bytes.iter();
-                if let Some(first) = bytes.next() {
-                    let _ = write!(text, "{first:02X}");
-                    for byte in bytes {
-                        let _ = write!(text, " {byte:02X}");
+                const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                let visible = &bytes[row.bytes.clone()];
+                text.reserve(visible.len() * 3);
+                for (index, &byte) in visible.iter().enumerate() {
+                    if index > 0 {
+                        text.push(' ');
                     }
+                    text.push(char::from(HEX[usize::from(byte >> 4)]));
+                    text.push(char::from(HEX[usize::from(byte & 0x0f)]));
                 }
+                row.bytes
             }
-        }
+        };
         Self {
-            bytes,
-            prefix_len,
-            sent,
+            id: row.id,
+            sent: row.sent,
             text,
+            prefix_len,
+            record: row.record,
+            display_bytes,
             mode,
         }
     }
 
+    pub(super) fn record_id(&self) -> RecordId {
+        self.record.get().expect("record is finalized").id
+    }
+
+    pub(super) fn bytes(&self) -> &[u8] {
+        &self.record.get().expect("record is finalized").bytes
+    }
+
+    pub(super) fn display_bytes(&self) -> Range<usize> {
+        self.display_bytes.clone()
+    }
+
+    pub(super) fn display_format(&self) -> (DisplayMode, usize) {
+        (self.mode, self.prefix_len)
+    }
+
+    pub(super) fn locate_bytes(&self) -> Range<usize> {
+        let mut range = self.display_bytes();
+        // Include the final zero-width position and ASCII line endings in
+        // navigation, even though those bytes have no visible glyph.
+        let visible_end = if self.mode == DisplayMode::Ascii {
+            line_payload(self.bytes()).len()
+        } else {
+            self.bytes().len()
+        };
+        if range.end == visible_end && (range.start < range.end || self.id == self.record_id()) {
+            range.end = self.bytes().len() + 1;
+        }
+        range
+    }
+
     pub(super) fn display_range(&self, raw: Range<usize>) -> Option<Range<usize>> {
-        if raw.is_empty() || raw.end > self.bytes.len() {
+        if raw.is_empty() {
+            return self.locate_bytes().contains(&raw.start).then(|| {
+                let caret = self.display_caret(raw.start);
+                caret..caret
+            });
+        }
+        let start = raw.start.max(self.display_bytes.start);
+        let end = raw.end.min(self.display_bytes.end);
+        if start >= end {
             return None;
         }
+        let start_offset = start - self.display_bytes.start;
+        let end_offset = end - self.display_bytes.start;
         let (start, end) = match self.mode {
-            DisplayMode::Hex => (raw.start * 3, raw.end * 3 - 1),
+            DisplayMode::Hex => (start_offset * 3, end_offset * 3 - 1),
             DisplayMode::Ascii => {
-                let bytes = line_payload(&self.bytes);
-                let visible = bytes.len();
-                if raw.start >= visible {
-                    return None;
-                }
+                let bytes = &self.bytes()[self.display_bytes.clone()];
                 (
-                    text_offset(bytes, raw.start, false),
-                    text_offset(bytes, raw.end.min(visible), true),
+                    text_offset(bytes, start_offset, false),
+                    text_offset(bytes, end_offset, true),
                 )
             }
         };
-        (start < end).then_some((self.prefix_len + start)..(self.prefix_len + end))
+        Some((self.prefix_len + start)..(self.prefix_len + end))
+    }
+
+    pub(super) fn display_caret(&self, byte: usize) -> usize {
+        let local =
+            byte.clamp(self.display_bytes.start, self.display_bytes.end) - self.display_bytes.start;
+        match self.mode {
+            DisplayMode::Hex => (self.prefix_len + local * 3).min(self.text.len()),
+            DisplayMode::Ascii => {
+                self.prefix_len
+                    + text_offset(&self.bytes()[self.display_bytes.clone()], local, false)
+            }
+        }
     }
 }
 
@@ -82,7 +197,34 @@ pub(super) fn line_payload(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
-// 高亮匹配字节，若跨过 UTF-8 字符内部或替换字符，则覆盖整个显示字符。
+// Keep a whole decoded character (including a replacement character) in the
+// following display fragment when an arrival or width boundary cuts through it.
+fn utf8_boundary(bytes: &[u8], at: usize) -> usize {
+    let is_continuation = |byte: u8| byte & 0xc0 == 0x80;
+    if at >= bytes.len() || !is_continuation(bytes[at]) {
+        return at;
+    }
+    let Some(start) = (at.saturating_sub(3)..at)
+        .rev()
+        .find(|&i| !is_continuation(bytes[i]))
+    else {
+        return at;
+    };
+    let window = &bytes[start..bytes.len().min(start + 4)];
+    let chunk = window.utf8_chunks().next().expect("window is not empty");
+    let first = chunk
+        .valid()
+        .chars()
+        .next()
+        .map_or(chunk.invalid().len(), char::len_utf8);
+    if start + first > at {
+        start
+    } else {
+        at
+    }
+}
+
+// A byte-level HEX result may cover only part of a decoded character.
 fn text_offset(bytes: &[u8], at: usize, end: bool) -> usize {
     let (mut raw, mut rendered) = (0, 0);
     for chunk in bytes.utf8_chunks() {
@@ -109,18 +251,111 @@ fn text_offset(bytes: &[u8], at: usize, end: bool) -> usize {
     rendered
 }
 
-pub(super) fn parse_hex(value: &str) -> Result<Vec<u8>, &'static str> {
-    let digits: Vec<_> = value.chars().filter(|ch| !ch.is_whitespace()).collect();
-    if digits.iter().any(|ch| !ch.is_ascii_hexdigit()) {
-        return Err("包含无效的 HEX 字符");
+fn hex_digits(value: &str) -> impl Iterator<Item = char> + '_ {
+    value.chars().filter(|ch| !ch.is_whitespace())
+}
+
+pub(super) fn validate_hex(value: &str) -> Result<(), &'static str> {
+    let mut count = 0usize;
+    for digit in hex_digits(value) {
+        if !digit.is_ascii_hexdigit() {
+            return Err("包含无效的 HEX 字符");
+        }
+        count += 1;
     }
-    if !digits.len().is_multiple_of(2) {
+    if !count.is_multiple_of(2) {
         return Err("HEX 字符数必须为偶数");
     }
-    Ok(digits
-        .chunks_exact(2)
-        .map(|pair| (pair[0].to_digit(16).unwrap() * 16 + pair[1].to_digit(16).unwrap()) as u8)
-        .collect())
+    Ok(())
+}
+
+pub(super) fn parse_hex(value: &str) -> Result<Vec<u8>, &'static str> {
+    validate_hex(value)?;
+    let mut digits = hex_digits(value);
+    let mut bytes = Vec::new();
+    while let Some(high) = digits.next() {
+        let low = digits.next().expect("validated even number of HEX digits");
+        bytes.push((high.to_digit(16).unwrap() * 16 + low.to_digit(16).unwrap()) as u8);
+    }
+    Ok(bytes)
+}
+
+#[derive(Default)]
+struct RecordBuilder {
+    bytes: Vec<u8>,
+    record: Option<(RecordId, Rc<OnceCell<LogRecord>>)>,
+    fragment: Option<(RecordId, DateTime<Local>, bool, usize)>,
+}
+
+impl RecordBuilder {
+    fn push(&mut self, packet: &PacketData, rows: &mut VecDeque<RawRow>) {
+        let mut offset = 0;
+        while offset < packet.bytes.len() {
+            if self.bytes.last() == Some(&b'\r') {
+                if packet.bytes[offset] == b'\n' {
+                    self.push_part(packet, offset..offset + 1, rows);
+                    offset += 1;
+                }
+                self.finish(rows);
+            }
+            if offset == packet.bytes.len() {
+                break;
+            }
+            let remaining = &packet.bytes[offset..];
+            let len = memchr2(b'\r', b'\n', remaining).map_or(remaining.len(), |index| index + 1);
+            self.push_part(packet, offset..offset + len, rows);
+            offset += len;
+            if self.bytes.last() == Some(&b'\n') {
+                self.finish(rows);
+            }
+        }
+    }
+
+    fn push_part(&mut self, packet: &PacketData, part: Range<usize>, rows: &mut VecDeque<RawRow>) {
+        let mut start = part.start;
+        while start < part.end {
+            let id = RecordId {
+                packet: packet.id,
+                offset: start,
+            };
+            self.record
+                .get_or_insert_with(|| (id, Rc::new(OnceCell::new())));
+            let (_, _, _, fragment_start) =
+                *self
+                    .fragment
+                    .get_or_insert((id, packet.time, packet.sent, self.bytes.len()));
+            let available = MAX_FRAGMENT_BYTES - (self.bytes.len() - fragment_start);
+            let end = part.end.min(start + available);
+            self.bytes.extend_from_slice(&packet.bytes[start..end]);
+            start = end;
+            if self.bytes.len() - fragment_start == MAX_FRAGMENT_BYTES {
+                self.flush_fragment(rows);
+            }
+        }
+    }
+
+    fn flush_fragment(&mut self, rows: &mut VecDeque<RawRow>) {
+        if let Some((id, time, sent, start)) = self.fragment.take() {
+            if rows.len() == MAX_DISPLAY_ROWS {
+                rows.pop_front();
+            }
+            rows.push_back(RawRow {
+                id,
+                time,
+                sent,
+                record: Rc::clone(&self.record.as_ref().expect("fragment has a record").1),
+                bytes: start..self.bytes.len(),
+            });
+        }
+    }
+
+    fn finish(&mut self, rows: &mut VecDeque<RawRow>) {
+        self.flush_fragment(rows);
+        if let Some((id, record)) = self.record.take() {
+            let bytes = std::mem::take(&mut self.bytes);
+            assert!(record.set(LogRecord { id, bytes }).is_ok());
+        }
+    }
 }
 
 pub(super) fn log_lines<'a>(
@@ -128,49 +363,43 @@ pub(super) fn log_lines<'a>(
     mode: DisplayMode,
     timestamp: bool,
 ) -> Vec<LogLine> {
-    let mut lines = Vec::new();
-    let mut pending = Vec::new();
-    let mut pending_time = None;
+    let packets: Vec<_> = packets.into_iter().collect();
+    // Every RX LF completes a logical record, even when its CR arrived in a
+    // different read or TX interrupted it. Once the suffix contains more than
+    // the retained row count, even the first possibly partial record is hidden.
+    let mut remaining = MAX_DISPLAY_ROWS + 1;
+    let start = packets
+        .iter()
+        .rposition(|packet| {
+            if let Packet::Data(packet) = packet {
+                remaining = remaining.saturating_sub(packet.rx_line_feeds);
+            }
+            remaining == 0
+        })
+        .unwrap_or(0);
+    build_log_lines(&packets[start..], mode, timestamp)
+}
 
-    for (time, bytes, sent) in packets {
-        if *sent || mode == DisplayMode::Hex {
-            if let Some(time) = pending_time.take() {
-                lines.push(LogLine::new(
-                    std::mem::take(&mut pending),
-                    time,
-                    false,
-                    mode,
-                    timestamp,
-                ));
+fn build_log_lines(packets: &[&Packet], mode: DisplayMode, timestamp: bool) -> Vec<LogLine> {
+    let mut rows = VecDeque::new();
+    let mut received = RecordBuilder::default();
+    for packet in packets {
+        match packet {
+            Packet::Data(packet) if packet.sent && !packet.bytes.is_empty() => {
+                received.flush_fragment(&mut rows);
+                let mut sent = RecordBuilder::default();
+                sent.push(packet, &mut rows);
+                sent.finish(&mut rows);
             }
-            if mode == DisplayMode::Hex {
-                lines.push(LogLine::new(bytes.clone(), time, *sent, mode, timestamp));
-            } else {
-                for line in bytes.split_inclusive(|byte| *byte == b'\n') {
-                    lines.push(LogLine::new(line.to_vec(), time, true, mode, timestamp));
-                }
-            }
-            continue;
-        }
-        for part in bytes.split_inclusive(|byte| *byte == b'\n') {
-            let first_arrival = *pending_time.get_or_insert(time);
-            pending.extend_from_slice(part);
-            if part.last() == Some(&b'\n') {
-                lines.push(LogLine::new(
-                    std::mem::take(&mut pending),
-                    first_arrival,
-                    false,
-                    mode,
-                    timestamp,
-                ));
-                pending_time = None;
-            }
+            Packet::Data(packet) if !packet.sent => received.push(packet, &mut rows),
+            Packet::SessionBoundary => received.finish(&mut rows),
+            Packet::Data(_) => {}
         }
     }
-    if let Some(time) = pending_time {
-        lines.push(LogLine::new(pending, time, false, mode, timestamp));
-    }
-    lines
+    received.finish(&mut rows);
+    rows.into_iter()
+        .map(|row| LogLine::new(row, mode, timestamp))
+        .collect()
 }
 
 #[cfg(test)]
@@ -182,49 +411,140 @@ mod tests {
         let time = Local::now();
         let text = "温度\r\n".as_bytes();
         let packets = [
-            (time, text[..2].to_vec(), false),
-            (time, text[2..].to_vec(), false),
+            Packet::data(time, text[..2].to_vec(), false),
+            Packet::data(time, text[2..7].to_vec(), false),
+            Packet::data(time, text[7..].to_vec(), false),
         ];
         let lines = log_lines(&packets, DisplayMode::Ascii, true);
         assert_eq!(lines.len(), 1);
         assert_eq!(&lines[0].text[lines[0].prefix_len..], "温度");
-        assert_eq!(lines[0].bytes, text);
+        assert_eq!(lines[0].bytes(), text);
         assert!(!lines[0].sent);
     }
 
     #[test]
-    fn tx_and_rx_are_separate_and_keep_original_bytes() {
+    fn tx_keeps_chronology_without_splitting_the_rx_record_or_utf8_character() {
         let time = Local::now();
         let packets = [
-            (time, b">>> literal".to_vec(), false),
-            (time, b"first\nsecond".to_vec(), true),
+            Packet::data(time, "A温".as_bytes()[..3].to_vec(), false),
+            Packet::data(time, b"first\nsecond".to_vec(), true),
+            Packet::data(time, "温度\r\n".as_bytes()[2..].to_vec(), false),
+        ];
+        let ascii = log_lines(&packets, DisplayMode::Ascii, false);
+        assert_eq!(
+            ascii
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>(),
+            ["A", ">>> first", ">>> second", "温度"]
+        );
+        assert_eq!(ascii[0].record_id(), ascii[3].record_id());
+        assert_eq!(ascii[0].bytes(), "A温度\r\n".as_bytes());
+        assert_eq!(ascii[1].bytes(), b"first\n");
+        let hex = log_lines(&packets, DisplayMode::Hex, false);
+        assert_eq!(hex[0].text, "41 E6 B8");
+        assert_eq!(hex[3].text, "A9 E5 BA A6 0D 0A");
+    }
+
+    #[test]
+    fn handles_cr_delimiters_and_does_not_reassemble_across_sessions() {
+        let time = Local::now();
+        let packets = [
+            Packet::data(time, b"left".to_vec(), false),
+            Packet::SessionBoundary,
+            Packet::data(time, b"right\rnext\r".to_vec(), false),
+            Packet::data(time, b"\nlast\n".to_vec(), false),
         ];
         let lines = log_lines(&packets, DisplayMode::Ascii, false);
         assert_eq!(
             lines
                 .iter()
-                .map(|value| value.text.as_str())
+                .map(|line| line.text.as_str())
                 .collect::<Vec<_>>(),
-            [">>> literal", ">>> first", ">>> second"]
+            ["left", "right", "next", "last"]
         );
-        assert!(!lines[0].sent);
-        assert!(lines[1].sent);
-        assert_eq!(lines[0].prefix_len, 0);
-        assert_eq!(lines[1].prefix_len, 4);
-        assert_eq!(lines[1].bytes, b"first\n");
+        assert_eq!(lines[2].bytes(), b"next\r\n");
+        assert_ne!(lines[0].record_id(), lines[1].record_id());
     }
 
     #[test]
     fn highlighting_byte_ranges_respects_utf8_and_hex_cells() {
         let time = Local::now();
-        let packets = [(time, vec![0xe6, 0xb8, 0xa9, 0xff, b'\r', b'\n'], false)];
+        let packets = [Packet::data(
+            time,
+            vec![0xe6, 0xb8, 0xa9, 0xff, b'\r', b'\n'],
+            false,
+        )];
         let ascii = log_lines(&packets, DisplayMode::Ascii, true);
         let visual = |bytes| &ascii[0].text[ascii[0].display_range(bytes).unwrap()];
         assert_eq!(visual(1..2), "温");
         assert_eq!(visual(3..4), "�");
         assert!(ascii[0].display_range(4..6).is_none());
-
         let hex = log_lines(&packets, DisplayMode::Hex, false);
         assert_eq!(&hex[0].text[hex[0].display_range(4..6).unwrap()], "0D 0A");
+    }
+
+    #[test]
+    fn display_width_does_not_split_utf8_or_change_logical_bytes() {
+        let time = Local::now();
+        let text = format!("{}温度", "a".repeat(MAX_FRAGMENT_BYTES - 1));
+        let packets = [Packet::data(time, text.as_bytes().to_vec(), false)];
+        let lines = log_lines(&packets, DisplayMode::Ascii, false);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text.len(), MAX_FRAGMENT_BYTES - 1);
+        assert_eq!(lines[1].text, "温度");
+        assert_eq!(lines[0].bytes(), text.as_bytes());
+        assert_eq!(lines[0].record_id(), lines[1].record_id());
+        assert_ne!(lines[0].id, lines[1].id);
+    }
+
+    #[test]
+    fn keeps_the_latest_rows_within_the_display_bound() {
+        let mut bytes = vec![b'\n'; MAX_DISPLAY_ROWS + 1];
+        bytes.extend_from_slice(b"latest\n");
+        let packets = [Packet::data(Local::now(), bytes, false)];
+        let lines = log_lines(&packets, DisplayMode::Ascii, false);
+        assert_eq!(lines.len(), MAX_DISPLAY_ROWS);
+        assert_eq!(lines[0].id.offset, 2);
+        assert_eq!(lines.last().unwrap().text, "latest");
+    }
+
+    #[test]
+    fn skipping_old_reads_keeps_the_same_records_after_the_display_limit() {
+        let time = Local::now();
+        let mut packets = vec![
+            Packet::data(time, b"old start".to_vec(), false),
+            Packet::data(time, b"old command".to_vec(), true),
+            Packet::data(time, b"old end\r".to_vec(), false),
+        ];
+        packets.extend((0..500).map(|_| Packet::data(time, b"\nrecord\r".repeat(43), false)));
+        packets.push(Packet::data(time, b"command".to_vec(), true));
+        packets.push(Packet::data(time, b"\nlatest\r\n".to_vec(), false));
+        for mode in [DisplayMode::Ascii, DisplayMode::Hex] {
+            let optimized = log_lines(&packets, mode, true);
+            let references: Vec<_> = packets.iter().collect();
+            let complete = build_log_lines(&references, mode, true);
+            assert_eq!(optimized.len(), MAX_DISPLAY_ROWS);
+            assert!(optimized.iter().zip(complete.iter()).all(|(a, b)| {
+                a.id == b.id
+                    && a.record_id() == b.record_id()
+                    && a.text == b.text
+                    && a.bytes() == b.bytes()
+            }));
+        }
+    }
+
+    #[test]
+    fn hex_validation_matches_parser_and_keeps_error_priority() {
+        for (input, expected) in [
+            ("00 A9\u{3000}Ff", Ok(())),
+            ("  ", Ok(())),
+            ("F0 A", Err("HEX 字符数必须为偶数")),
+            ("A X F", Err("包含无效的 HEX 字符")),
+        ] {
+            assert_eq!(validate_hex(input), expected);
+            assert_eq!(parse_hex(input).map(|_| ()), expected);
+        }
+        assert_eq!(parse_hex("00 A9\u{3000}Ff"), Ok(vec![0x00, 0xa9, 0xff]));
     }
 }

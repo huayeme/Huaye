@@ -1,25 +1,27 @@
 use crate::components::{controls, icons::Icon};
-use crate::core::config::DisplayMode;
+use crate::core::config::{CapturePreferences, DisplayMode};
 use crate::core::events::AppEvent;
 use crate::core::state::GlobalState;
 use crate::core::theme::ThemeConfig;
 use eframe::egui;
 use std::io::Read;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 enum Category {
     #[default]
     General,
     Serial,
+    Capture,
 }
 
 impl Category {
-    const ALL: [Self; 2] = [Self::General, Self::Serial];
+    const ALL: [Self; 3] = [Self::General, Self::Serial, Self::Capture];
 
     fn label(self) -> &'static str {
         match self {
             Self::General => "常规与外观",
             Self::Serial => "收发偏好",
+            Self::Capture => "自动保存",
         }
     }
 
@@ -27,6 +29,7 @@ impl Category {
         match self {
             Self::General => Icon::Settings,
             Self::Serial => Icon::Sliders,
+            Self::Capture => Icon::Copy,
         }
     }
 }
@@ -232,11 +235,26 @@ impl SettingsModule {
                 "自动滚动",
                 "CRLF",
                 "ASCII",
+                "UTF-8",
                 "HEX",
             ],
         );
+        let capture_visible = visible(
+            &query,
+            self.category,
+            Category::Capture,
+            &[
+                "自动保存",
+                "原始收发字节",
+                "可读收发日志",
+                "保存目录",
+                "磁盘空间",
+                "分段",
+                "captures",
+            ],
+        );
         egui::ScrollArea::vertical()
-            .id_salt("settings-content")
+            .id_salt(("settings-content", self.category))
             .max_height(height)
             .min_scrolled_height(0.)
             .auto_shrink([false, false])
@@ -296,16 +314,50 @@ impl SettingsModule {
                         let _ = tx.try_send(AppEvent::UpdateSerialPreferences(preferences));
                     }
                 }
-                if !theme_visible && !drag_visible && !reset_visible && !serial_visible {
+                if capture_visible {
+                    let mut preferences = state.capture_preferences.clone();
+                    capture_settings(ui, theme, &mut preferences);
+                    if preferences != state.capture_preferences {
+                        let _ = tx.try_send(AppEvent::UpdateCapturePreferences(preferences));
+                    }
+                }
+                if !theme_visible
+                    && !drag_visible
+                    && !reset_visible
+                    && !serial_visible
+                    && !capture_visible
+                {
                     ui.label("未找到匹配的设置");
                 }
             });
     }
 }
 
+fn capture_settings(ui: &mut egui::Ui, theme: &ThemeConfig, preferences: &mut CapturePreferences) {
+    section(ui, "串口自动保存");
+    ui.label(egui::RichText::new("设置在下次打开串口时生效。").weak());
+    controls::switch(ui, theme, "保存原始收发字节", &mut preferences.raw)
+        .on_hover_text("将发送和接收的原始字节分别保存为 BIN 文件");
+    controls::switch(ui, theme, "保存可读收发日志", &mut preferences.readable)
+        .on_hover_text("将带时间和方向的数据保存为 UTF-8 日志");
+
+    ui.add_space(6.);
+    ui.label("保存目录");
+    ui.add(
+        egui::TextEdit::singleline(&mut preferences.directory)
+            .id_salt("capture-directory")
+            .hint_text("程序目录下的 captures")
+            .desired_width(f32::INFINITY),
+    )
+    .on_hover_text("可输入或粘贴目录。相对路径从程序目录开始。");
+    ui.add_space(6.);
+    ui.label(egui::RichText::new("每次连接单独建档，达到 64 MiB 或 30 分钟时分段。").weak());
+    ui.label(egui::RichText::new("可用空间低于 256 MiB 时停止保存并提示。已有文件保留。").weak());
+}
+
 fn format_choice(ui: &mut egui::Ui, id: &str, format: &mut DisplayMode) {
     let label = match format {
-        DisplayMode::Ascii => "ASCII",
+        DisplayMode::Ascii => "UTF-8",
         DisplayMode::Hex => "HEX",
     };
     egui::ComboBox::from_id_salt(id)
@@ -313,7 +365,7 @@ fn format_choice(ui: &mut egui::Ui, id: &str, format: &mut DisplayMode) {
         .selected_text(label)
         .icon(controls::chevron)
         .show_ui(ui, |ui| {
-            ui.selectable_value(format, DisplayMode::Ascii, "ASCII");
+            ui.selectable_value(format, DisplayMode::Ascii, "UTF-8");
             ui.selectable_value(format, DisplayMode::Hex, "HEX");
         });
 }
@@ -528,6 +580,12 @@ mod tests {
             Category::General,
             Category::General,
             &["拖动时全透明"]
+        ));
+        assert!(visible(
+            "保存目录",
+            Category::General,
+            Category::Capture,
+            &["自动保存", "保存目录"]
         ));
     }
 }
