@@ -47,13 +47,6 @@ impl AppModule for SerialView {
             "仪表盘"
         }
     }
-    fn icon(&self) -> &str {
-        if self.detailed {
-            "🔌"
-        } else {
-            "📊"
-        }
-    }
     fn show_content(
         &mut self,
         ui: &mut egui::Ui,
@@ -89,7 +82,6 @@ mod tests {
     fn test_dashboard_module() {
         let (home, detailed) = SerialView::pair(Terminal::default());
         assert_eq!(home.name(), "仪表盘");
-        assert_eq!(home.icon(), "📊");
         assert_eq!(detailed.id(), "terminal");
     }
     #[test]

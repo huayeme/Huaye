@@ -5,7 +5,6 @@ use eframe::egui;
 #[allow(dead_code)]
 pub trait AppModule {
     fn name(&self) -> &str;
-    fn icon(&self) -> &str;
 
     fn show_content(
         &mut self,

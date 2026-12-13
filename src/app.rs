@@ -369,7 +369,6 @@ impl eframe::App for MyApp {
             visuals.widgets.inactive.bg_stroke = crate::components::controls::line(theme);
             visuals.widgets.noninteractive.bg_stroke = crate::components::controls::line(theme);
             visuals.selection.bg_fill = theme.logo_color;
-            visuals.slider_trailing_fill = true;
             visuals.selection.stroke.color = egui::Color32::WHITE;
             visuals.hyperlink_color = theme.logo_color;
             visuals.override_text_color = Some(theme.text_color);
