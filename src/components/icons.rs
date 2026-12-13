@@ -43,6 +43,7 @@ svg_icons! {
     Minimize => "mingcute/minimize.svg",
     Settings => "mingcute/settings-3.svg",
     Search => "mingcute/search.svg",
+    Filter => "mingcute/filter.svg",
     ChevronDown => "mingcute/down-small.svg",
     ChevronUp => "mingcute/up-small.svg",
     Success => "mingcute/check-circle.svg",

@@ -1475,6 +1475,7 @@ dependencies = [
  "egui",
  "flume",
  "image",
+ "regex-automata",
  "resvg",
  "rfd",
  "serde",

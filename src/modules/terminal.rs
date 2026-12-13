@@ -1,3 +1,5 @@
+use super::terminal_filter::TerminalFilters;
+use super::terminal_log::{log_lines, LogLine, Packet};
 use crate::components::three_panel::ThreePanelLayout;
 use crate::components::{controls, icons::Icon};
 use crate::core::config::{DisplayMode, SerialPreferences};
@@ -68,9 +70,11 @@ pub struct Terminal {
     add_crlf: bool,
 
     // B区 - 接收/发送数据缓冲 (third field: true = TX, false = RX)
-    rx_buffer: RingBuffer<(chrono::DateTime<chrono::Local>, Vec<u8>, bool)>,
+    rx_buffer: RingBuffer<Packet>,
     rx_dirty: bool,
-    cached_rx_lines: Vec<String>,
+    cached_rx_lines: Vec<LogLine>,
+    filters: TerminalFilters,
+    last_rx_refresh: Option<std::time::Instant>,
     is_auto_scroll: bool,
 
     // C区 - 发送区状态
@@ -110,6 +114,8 @@ impl Default for Terminal {
             rx_buffer: RingBuffer::new(5000),
             rx_dirty: false,
             cached_rx_lines: Vec::new(),
+            filters: TerminalFilters::default(),
+            last_rx_refresh: None,
             is_auto_scroll: true,
 
             tx_text: String::new(),
@@ -356,74 +362,12 @@ impl Terminal {
     }
 
     fn rebuild_rx_cache(&mut self) {
-        self.cached_rx_lines.clear();
-        let (s1, s2) = self.rx_buffer.as_slices();
-        let mut current_line = String::new();
-
-        for (time, data, is_tx) in s1.iter().chain(s2.iter()) {
-            // TX 数据独立成行，先 flush 未完成的 RX 行
-            if *is_tx {
-                if !current_line.is_empty() {
-                    self.cached_rx_lines.push(current_line.clone());
-                    current_line.clear();
-                }
-                let mut tx_line = String::new();
-                if self.show_timestamp {
-                    tx_line.push_str(&format!("[{}] ", time.format("%H:%M:%S.%3f")));
-                }
-                tx_line.push_str(">>> ");
-                match self.rx_display_mode {
-                    DisplayMode::Ascii => {
-                        let text = String::from_utf8_lossy(data).to_string();
-                        let trimmed = text.trim_end_matches(&['\r', '\n'][..]);
-                        tx_line.push_str(trimmed);
-                    }
-                    DisplayMode::Hex => {
-                        for byte in data {
-                            tx_line.push_str(&format!("{:02X} ", byte));
-                        }
-                    }
-                }
-                self.cached_rx_lines.push(tx_line);
-                continue;
-            }
-
-            match self.rx_display_mode {
-                DisplayMode::Ascii => {
-                    let formatted_data = String::from_utf8_lossy(data).to_string();
-                    for chunk in formatted_data.split_inclusive('\n') {
-                        if self.show_timestamp && current_line.is_empty() {
-                            current_line.push_str(&format!("[{}] ", time.format("%H:%M:%S.%3f")));
-                        }
-                        current_line.push_str(chunk);
-
-                        if chunk.ends_with('\n') {
-                            if current_line.ends_with('\n') {
-                                current_line.pop();
-                            }
-                            if current_line.ends_with('\r') {
-                                current_line.pop();
-                            }
-                            self.cached_rx_lines.push(current_line.clone());
-                            current_line.clear();
-                        }
-                    }
-                }
-                DisplayMode::Hex => {
-                    if self.show_timestamp {
-                        current_line.push_str(&format!("[{}] ", time.format("%H:%M:%S.%3f")));
-                    }
-                    for byte in data {
-                        current_line.push_str(&format!("{:02X} ", byte));
-                    }
-                    self.cached_rx_lines.push(current_line.clone());
-                    current_line.clear();
-                }
-            }
-        }
-        if !current_line.is_empty() {
-            self.cached_rx_lines.push(current_line);
-        }
+        let (first, second) = self.rx_buffer.as_slices();
+        self.cached_rx_lines = log_lines(
+            first.iter().chain(second),
+            self.rx_display_mode,
+            self.show_timestamp,
+        );
     }
 
     fn send_data(&mut self, app_tx: &Sender<AppEvent>) {
@@ -731,39 +675,67 @@ impl Terminal {
         if self.rx_dirty && !self.paused {
             self.rebuild_rx_cache();
             self.rx_dirty = false;
+            self.filters.invalidate();
+            self.last_rx_refresh = Some(std::time::Instant::now());
         }
+    }
+
+    fn refresh_rx_frame(&mut self, ctx: &egui::Context) {
+        if !self.rx_dirty || self.paused {
+            return;
+        }
+        // 串口高吞吐时合并大缓冲区的重排，手动切换的操作仍立即刷新。
+        if self.cached_rx_lines.len() > 256 {
+            if let Some(last) = self.last_rx_refresh {
+                if let Some(remaining) = Duration::from_millis(40).checked_sub(last.elapsed()) {
+                    ctx.request_repaint_after(remaining);
+                    return;
+                }
+            }
+        }
+        self.refresh_rx_display();
     }
 
     fn receive(&mut self, ui: &mut egui::Ui, t: &ThemeConfig, tx: &Sender<AppEvent>) {
         let w = ui.available_width();
+        self.filters.refresh(&self.cached_rx_lines);
         ui.horizontal(|ui| {
-            if w >= 245. {
+            if w >= 290. {
                 controls::heading(ui, t, Icon::Wave, "收发记录");
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if w < 210. {
                     ui.spacing_mut().item_spacing.x = 3.;
                 }
-                let copy_hint = if self.cached_rx_lines.is_empty() {
-                    "暂无记录可复制"
-                } else {
-                    "复制已显示的记录"
-                };
                 if controls::tool(ui, t, Icon::Trash, "清空收发记录", None).clicked()
                     && !self.rx_buffer.is_empty()
                 {
                     self.rx_buffer.clear();
                     self.cached_rx_lines.clear();
                     self.rx_dirty = false;
+                    self.filters.invalidate();
+                    self.filters.refresh(&self.cached_rx_lines);
                     let _ = tx.try_send(AppEvent::ToastRequest {
                         text: "已清空收发记录".to_owned(),
                         is_error: false,
                     });
                 }
+                let copy_hint = if self.filters.visible.is_empty() {
+                    "暂无记录可复制"
+                } else {
+                    "复制已显示的记录"
+                };
                 if controls::tool(ui, t, Icon::Copy, copy_hint, None).clicked()
-                    && !self.cached_rx_lines.is_empty()
+                    && !self.filters.visible.is_empty()
                 {
-                    ui.ctx().copy_text(self.cached_rx_lines.join("\n"));
+                    let text = self
+                        .filters
+                        .visible
+                        .iter()
+                        .map(|i| self.cached_rx_lines[*i].text.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    ui.ctx().copy_text(text);
                     let _ = tx.try_send(AppEvent::ToastRequest {
                         text: "已复制收发记录".to_owned(),
                         is_error: false,
@@ -787,18 +759,39 @@ impl Terminal {
                         is_error: false,
                     });
                 }
-                if w >= 245. {
+                let filter_hint = if self.filters.open {
+                    "收起筛选"
+                } else {
+                    "搜索与筛选记录"
+                };
+                if controls::tool(
+                    ui,
+                    t,
+                    Icon::Filter,
+                    filter_hint,
+                    Some(self.filters.open || self.filters.active()),
+                )
+                .clicked()
+                {
+                    self.filters.open = !self.filters.open;
+                }
+                if w >= 290. {
                     ui.separator();
                 }
-                if w >= 144. && Self::mode(ui, t, &mut self.rx_display_mode) {
+                if w >= 176. && Self::mode(ui, t, &mut self.rx_display_mode) {
                     self.rx_dirty = true;
+                    self.refresh_rx_display();
                 }
             });
         });
-        if w < 144. && Self::mode(ui, t, &mut self.rx_display_mode) {
+        if w < 176. && Self::mode(ui, t, &mut self.rx_display_mode) {
             self.rx_dirty = true;
+            self.refresh_rx_display();
         }
-        self.refresh_rx_display();
+        if self.filters.open {
+            self.filters.show(ui, t);
+        }
+        self.filters.refresh(&self.cached_rx_lines);
         ui.add_space(3.);
         ui.separator();
         ui.add_space(3.);
@@ -806,7 +799,7 @@ impl Terminal {
         if !area.is_positive() {
             return;
         }
-        if self.cached_rx_lines.is_empty() {
+        if self.filters.visible.is_empty() {
             let p = ui.painter();
             let c = area.center();
             let large = area.height() > 145. && w > 260.;
@@ -815,7 +808,9 @@ impl Terminal {
                 p.circle_filled(center, 32., t.logo_color.gamma_multiply(0.08));
                 Icon::Wave.paint(p, center, 32., t.logo_color);
             }
-            let (title, sub) = if self.paused {
+            let (title, sub) = if !self.cached_rx_lines.is_empty() {
+                ("没有匹配的记录", "调整筛选规则以查看其他记录")
+            } else if self.paused {
                 ("已暂停显示", "点击继续显示，查看最新数据")
             } else if self.is_open {
                 ("等待数据", "串口已连接，收到的数据将在这里显示")
@@ -840,25 +835,22 @@ impl Terminal {
             }
         } else {
             let row_h = ui.text_style_height(&egui::TextStyle::Monospace);
-            egui::ScrollArea::both()
+            let mut scroll = egui::ScrollArea::both()
                 .id_salt("rx")
                 .auto_shrink([false, false])
-                .stick_to_bottom(self.is_auto_scroll)
-                .show_rows(ui, row_h, self.cached_rx_lines.len(), |ui, rows| {
-                    for i in rows {
-                        let text = &self.cached_rx_lines[i];
-                        ui.add(
-                            egui::Label::new(egui::RichText::new(text).monospace().color(
-                                if text.contains(">>> ") {
-                                    t.logo_color
-                                } else {
-                                    t.text_color
-                                },
-                            ))
-                            .extend(),
-                        );
-                    }
-                });
+                .min_scrolled_height(0.)
+                .stick_to_bottom(self.is_auto_scroll && !self.filters.has_search());
+            if let Some(row) = self.filters.take_jump() {
+                scroll = scroll.vertical_scroll_offset(
+                    row.saturating_sub(1) as f32 * (row_h + ui.spacing().item_spacing.y),
+                );
+            }
+            scroll.show_rows(ui, row_h, self.filters.visible.len(), |ui, rows| {
+                for i in rows {
+                    let line = &self.cached_rx_lines[self.filters.visible[i]];
+                    ui.add(self.filters.label(i, line, t));
+                }
+            });
         }
     }
 
@@ -980,7 +972,7 @@ impl Terminal {
         tx: &Sender<AppEvent>,
         layout: &mut ThreePanelLayout,
     ) {
-        self.refresh_rx_display();
+        self.refresh_rx_frame(ui.ctx());
         let t = &state.theme;
         let rects = layout.compute(ui.available_rect_before_wrap(), t.ui_spacing);
         let panel =
@@ -1055,7 +1047,11 @@ mod tests {
             .unwrap();
         terminal.handle_background_events(&app_tx);
         terminal.refresh_rx_display();
-        let frozen = terminal.cached_rx_lines.clone();
+        let frozen: Vec<_> = terminal
+            .cached_rx_lines
+            .iter()
+            .map(|line| line.text.clone())
+            .collect();
 
         terminal.paused = true;
         events
@@ -1066,7 +1062,14 @@ mod tests {
             .unwrap();
         terminal.handle_background_events(&app_tx);
         terminal.refresh_rx_display();
-        assert_eq!(terminal.cached_rx_lines, frozen);
+        assert_eq!(
+            terminal
+                .cached_rx_lines
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>(),
+            frozen
+        );
         assert_eq!(terminal.rx_bytes, 13);
         assert_eq!(terminal.tx_bytes, 4);
         assert_eq!(terminal.rx_buffer.len(), 3);
@@ -1076,11 +1079,11 @@ mod tests {
         assert!(terminal
             .cached_rx_lines
             .iter()
-            .any(|line| line.contains("after")));
+            .any(|line| line.text.contains("after")));
         assert!(terminal
             .cached_rx_lines
             .iter()
-            .any(|line| line.contains("sent")));
+            .any(|line| line.text.contains("sent")));
     }
 
     #[test]
