@@ -1,8 +1,6 @@
 use super::icons::Icon;
 use crate::core::theme::ThemeConfig;
-use egui::{
-    pos2, vec2, Align2, Color32, FontId, Rect, Response, Sense, Stroke, StrokeKind, Ui,
-};
+use egui::{pos2, vec2, Align2, Color32, FontId, Rect, Response, Sense, Stroke, StrokeKind, Ui};
 
 pub fn muted(t: &ThemeConfig) -> Color32 {
     t.text_color.gamma_multiply(0.64)
@@ -42,7 +40,6 @@ pub fn segments(
     ui: &mut Ui,
     t: &ThemeConfig,
     labels: [&str; 2],
-    glyphs: Option<[Icon; 2]>,
     selected: Option<usize>,
     width: f32,
 ) -> Option<usize> {
@@ -91,14 +88,8 @@ pub fn segments(
         } else {
             muted(t)
         };
-        let mut center = item.center();
-        if let Some(icons) = glyphs {
-            let dx = label.chars().count() as f32 * 6.5 + 3.;
-            icons[i].paint(ui.painter(), center - vec2(dx, 0.), 16., color);
-            center.x += 10.;
-        }
         ui.painter().text(
-            center,
+            item.center(),
             Align2::CENTER_CENTER,
             *label,
             FontId::proportional(13.),
@@ -127,77 +118,45 @@ pub fn heading(ui: &mut Ui, t: &ThemeConfig, glyph: Icon, label: &str) {
     );
 }
 
-pub fn status(
-    ui: &mut Ui,
-    t: &ThemeConfig,
-    r: Rect,
-    hint: &str,
-    selected: Option<usize>,
-    cpu: f32,
-    mem: u64,
-) -> Option<usize> {
+pub fn status(ui: &Ui, t: &ThemeConfig, r: Rect, hint: &str, cpu: f32, mem: u64) {
     let cy = r.center().y;
-    ui.painter().rect(
+    let painter = ui.painter();
+    painter.rect(
         r,
         t.panel_radius(),
         t.title_bg_color.gamma_multiply(t.bg_opacity),
         line(t),
         StrokeKind::Inside,
     );
-    let color = if hint == "正在通信" {
-        t.btn_max_bg
-    } else if hint == "正在连接..." {
-        t.btn_min_bg
-    } else {
-        t.scrollbar_color
+    let color = match hint {
+        "正在通信" => t.btn_max_bg,
+        "正在连接..." => t.btn_min_bg,
+        _ => t.scrollbar_color,
     };
-    ui.painter()
-        .circle_filled(pos2(r.left() + 16., cy), 3.7, color);
+    painter.circle_filled(pos2(r.left() + 16., cy), 3.7, color);
+
+    let color = muted(t);
     let font = FontId::proportional(13.);
-    ui.painter().text(
-        pos2(r.left() + 28., cy),
-        Align2::LEFT_CENTER,
-        hint,
-        font.clone(),
-        muted(t),
-    );
-    let mut x = r.right() - 14.;
-    if r.width() > 575. {
-        for (glyph, label, w) in [
-            (
-                Icon::Memory,
-                format!("{:.1} MB", mem as f32 / 1048576.),
-                92.,
-            ),
-            (Icon::Cpu, format!("CPU  {:.1}%", cpu), 102.),
-        ] {
-            x -= w;
-            glyph.paint(ui.painter(), pos2(x + 9., cy), 16., muted(t));
-            ui.painter().text(
-                pos2(x + 23., cy),
-                Align2::LEFT_CENTER,
-                label,
-                font.clone(),
-                muted(t),
-            );
+    let status = painter.layout_no_wrap(hint.into(), font.clone(), color);
+    let status_pos = pos2(r.left() + 28., cy - status.size().y / 2.);
+    let status_right = status_pos.x + status.size().x;
+    painter.galley(status_pos, status, color);
+
+    let mut right = r.right() - 14.;
+    for (glyph, label) in [
+        (Icon::Memory, format!("{:.1} MB", mem as f32 / 1048576.)),
+        (Icon::Cpu, format!("CPU  {:.1}%", cpu)),
+    ] {
+        let text = painter.layout_no_wrap(label, font.clone(), color);
+        let left = right - text.size().x - 23.;
+        if left < status_right + 12. {
+            break;
         }
-        x -= 14.;
-        ui.painter().vline(x, cy - 8.0..=cy + 8., line(t));
-        x -= 16.;
+        glyph.paint(painter, pos2(left + 9., cy), 16., color);
+        let pos = pos2(left + 23., cy - text.size().y / 2.);
+        painter.galley(pos, text, color);
+        right = left - 18.;
     }
-    let w = if r.width() > 360. { 194. } else { 150. };
-    let nav = Rect::from_center_size(pos2(x - w / 2., cy), vec2(w, 28.));
-    ui.scope_builder(egui::UiBuilder::new().max_rect(nav), |ui| {
-        segments(
-            ui,
-            t,
-            ["主页", "串口助手"],
-            (w > 160.).then_some([Icon::Home, Icon::Port]),
-            selected,
-            w,
-        )
-    })
-    .inner
 }
 
 /// 固定宽度的原生样式开关，支持鼠标及键盘切换。
@@ -254,44 +213,4 @@ pub fn chevron(ui: &Ui, r: Rect, v: &egui::style::WidgetVisuals, open: bool) {
         22.,
         v.fg_stroke.color.gamma_multiply(0.74),
     );
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn footer_navigation_works_at_both_widths() {
-        for width in [300., 1000.] {
-            let ctx = egui::Context::default();
-            let t = ThemeConfig::default();
-            let area = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 42.));
-            let x = if width > 575. {
-                width - 14. - 194. - 30. - 48.5
-            } else {
-                width - 14. - 37.5
-            };
-            let pos = pos2(x, 21.);
-            let mut result = None;
-            for pressed in [None, Some(true), Some(false)] {
-                let mut input = egui::RawInput::default();
-                input.events.push(egui::Event::PointerMoved(pos));
-                if let Some(pressed) = pressed {
-                    input.events.push(egui::Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed,
-                        modifiers: egui::Modifiers::NONE,
-                    });
-                }
-                let mut output = ctx.run_ui(input, |ui| {
-                    if let Some(index) = status(ui, &t, area, "就绪", Some(0), 0., 0) {
-                        result = Some(index);
-                    }
-                });
-                output.textures_delta.clear();
-            }
-            assert_eq!(result, Some(1), "width {width}");
-        }
-    }
 }

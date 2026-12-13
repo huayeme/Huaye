@@ -1,5 +1,5 @@
-use crate::components::{controls, icons::Icon};
 use crate::components::three_panel::ThreePanelLayout;
+use crate::components::{controls, icons::Icon};
 use crate::core::data_pipeline::RingBuffer;
 use crate::core::events::AppEvent;
 use crate::core::state::GlobalState;
@@ -305,7 +305,7 @@ impl Terminal {
         }
     }
 
-    pub(super) fn handle_background_events(&mut self, app_tx: &Sender<AppEvent>) {
+    pub fn handle_background_events(&mut self, app_tx: &Sender<AppEvent>) {
         for event in self.bg_rx.try_iter().take(100) {
             match event {
                 BackgroundEvent::Opened(port) => {
@@ -495,7 +495,7 @@ impl Terminal {
         });
     }
 
-    pub(super) fn status_bar_hint(&self) -> &'static str {
+    pub fn status_bar_hint(&self) -> &'static str {
         if self.is_connecting {
             "正在连接..."
         } else if self.is_open {
@@ -505,17 +505,11 @@ impl Terminal {
         }
     }
 
-    pub(super) fn on_exit(&self) {
+    pub fn on_exit(&self) {
         let _ = self.bg_tx.try_send(BackgroundCommand::Close);
     }
 
-    fn config(
-        &mut self,
-        ui: &mut egui::Ui,
-        t: &ThemeConfig,
-        tx: &Sender<AppEvent>,
-        detailed: bool,
-    ) {
+    fn config(&mut self, ui: &mut egui::Ui, t: &ThemeConfig, tx: &Sender<AppEvent>) {
         use serialport::{DataBits::*, Parity, StopBits};
         let small = ui.available_width() < 164.;
         let muted = controls::muted(t);
@@ -662,19 +656,17 @@ impl Terminal {
         ui.add_space(6.);
         ui.separator();
         ui.add_space(3.);
-        if detailed {
-            ui.spacing_mut().interact_size.y = 24.;
-            ui.spacing_mut().item_spacing.y = 7.;
-            ui.horizontal(|ui| controls::heading(ui, t, Icon::Down, "接收设置"));
-            if controls::switch(ui, t, "显示时间戳", &mut self.show_timestamp).changed() {
-                self.rx_dirty = true;
-            }
-            controls::switch(ui, t, "自动滚动", &mut self.is_auto_scroll);
-            ui.separator();
-            ui.horizontal(|ui| controls::heading(ui, t, Icon::Up, "发送设置"));
-            controls::switch(ui, t, "追加 CRLF", &mut self.add_crlf);
-            ui.separator();
+        ui.spacing_mut().interact_size.y = 24.;
+        ui.spacing_mut().item_spacing.y = 7.;
+        ui.horizontal(|ui| controls::heading(ui, t, Icon::Down, "接收设置"));
+        if controls::switch(ui, t, "显示时间戳", &mut self.show_timestamp).changed() {
+            self.rx_dirty = true;
         }
+        controls::switch(ui, t, "自动滚动", &mut self.is_auto_scroll);
+        ui.separator();
+        ui.horizontal(|ui| controls::heading(ui, t, Icon::Up, "发送设置"));
+        controls::switch(ui, t, "追加 CRLF", &mut self.add_crlf);
+        ui.separator();
         ui.horizontal(|ui| controls::heading(ui, t, Icon::Chart, "传输统计"));
         for (kind, color, key, bytes) in [
             (Icon::Down, t.logo_color, "接收", self.rx_bytes),
@@ -721,7 +713,6 @@ impl Terminal {
             ui,
             t,
             ["ASCII", "HEX"],
-            None,
             Some(usize::from(old == DisplayMode::Hex)),
             116.,
         ) {
@@ -734,19 +725,10 @@ impl Terminal {
         old != *mode
     }
 
-    fn receive(&mut self, ui: &mut egui::Ui, t: &ThemeConfig, detailed: bool) {
+    fn receive(&mut self, ui: &mut egui::Ui, t: &ThemeConfig) {
         let w = ui.available_width();
         ui.horizontal(|ui| {
-            controls::heading(
-                ui,
-                t,
-                Icon::Wave,
-                if detailed {
-                    "收发记录"
-                } else {
-                    "数据接收"
-                },
-            );
+            controls::heading(ui, t, Icon::Wave, "收发记录");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if w > 220. && controls::tool(ui, t, Icon::Trash, "清空显示").clicked() {
                     self.rx_buffer.clear();
@@ -757,21 +739,12 @@ impl Terminal {
                     ui.ctx().copy_text(self.cached_rx_lines.join("\n"));
                 }
                 if w > 480. || (self.paused && w > 405.) {
-                    if detailed || self.paused {
-                        let label = if self.paused {
-                            "继续显示"
-                        } else {
-                            "暂停显示"
-                        };
-                        ui.toggle_value(&mut self.paused, label);
+                    let label = if self.paused {
+                        "继续显示"
                     } else {
-                        controls::switch(ui, t, "自动滚动", &mut self.is_auto_scroll);
-                        if w > 540.
-                            && controls::switch(ui, t, "时间戳", &mut self.show_timestamp).changed()
-                        {
-                            self.rx_dirty = true;
-                        }
-                    }
+                        "暂停显示"
+                    };
+                    ui.toggle_value(&mut self.paused, label);
                     ui.separator();
                 }
                 if Self::mode(ui, t, &mut self.rx_display_mode) {
@@ -842,16 +815,13 @@ impl Terminal {
         }
     }
 
-    fn send(&mut self, ui: &mut egui::Ui, t: &ThemeConfig, tx: &Sender<AppEvent>, detailed: bool) {
+    fn send(&mut self, ui: &mut egui::Ui, t: &ThemeConfig, tx: &Sender<AppEvent>) {
         let w = ui.available_width();
         if ui.available_height() > 72. {
             ui.horizontal(|ui| {
                 controls::heading(ui, t, Icon::Send, "数据发送");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     Self::mode(ui, t, &mut self.tx_display_mode);
-                    if !detailed && w > 410. {
-                        controls::switch(ui, t, "追加 CRLF", &mut self.add_crlf);
-                    }
                 });
             });
             ui.add_space(3.);
@@ -956,17 +926,13 @@ impl Terminal {
         }
     }
 
-    pub(super) fn show_content(
+    pub fn show_content(
         &mut self,
         ui: &mut egui::Ui,
         state: &GlobalState,
         tx: &Sender<AppEvent>,
         layout: &mut ThreePanelLayout,
-        detailed: bool,
     ) {
-        if !detailed {
-            self.paused = false;
-        }
         if self.rx_dirty && !self.paused {
             self.rebuild_rx_cache();
             self.rx_dirty = false;
@@ -995,34 +961,20 @@ impl Terminal {
                 });
             };
         panel(ui, rects.a, "connection", &mut |ui| {
-            ui.horizontal(|ui| {
-                controls::heading(
-                    ui,
-                    t,
-                    Icon::Sliders,
-                    if detailed {
-                        "串口设置"
-                    } else {
-                        "控制面板"
-                    },
-                )
-            });
+            ui.horizontal(|ui| controls::heading(ui, t, Icon::Sliders, "串口设置"));
             ui.add_space(6.);
             ui.separator();
             ui.add_space(6.);
             egui::ScrollArea::vertical()
                 .id_salt("settings")
+                .min_scrolled_height(0.)
                 .auto_shrink([false, false])
-                .show(ui, |ui| self.config(ui, t, tx, detailed));
+                .show(ui, |ui| self.config(ui, t, tx));
         });
         layout.handle_a_splitter(ui, &rects, tx);
-        panel(ui, rects.b, "receive", &mut |ui| {
-            self.receive(ui, t, detailed)
-        });
+        panel(ui, rects.b, "receive", &mut |ui| self.receive(ui, t));
         layout.handle_c_splitter(ui, &rects, tx);
-        panel(ui, rects.c, "send", &mut |ui| {
-            self.send(ui, t, tx, detailed)
-        });
+        panel(ui, rects.c, "send", &mut |ui| self.send(ui, t, tx));
         layout.allocate(ui, &rects);
     }
 }

@@ -1,8 +1,12 @@
-use crate::components::{decorations::WindowButton, icons::Icon};
+use crate::components::{
+    decorations::WindowButton,
+    icons::Icon,
+    three_panel::{SplitterLabels, ThreePanelLayout},
+};
 use crate::core::events::AppEvent;
-use crate::core::module::AppModule;
 use crate::core::state::GlobalState;
 use crate::core::theme::*;
+use crate::modules::{settings::SettingsModule, terminal::Terminal};
 use eframe::egui;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -15,8 +19,10 @@ pub struct ToastMessage {
 }
 
 pub struct MyApp {
-    modules: Vec<Box<dyn AppModule>>,
-    current_index: usize,
+    terminal: Terminal,
+    terminal_layout: ThreePanelLayout,
+    settings: SettingsModule,
+    settings_open: bool,
 
     event_tx: flume::Sender<AppEvent>,
     event_rx: flume::Receiver<AppEvent>,
@@ -42,8 +48,6 @@ pub struct MyApp {
 
 impl MyApp {
     pub fn new(event_rx: flume::Receiver<AppEvent>) -> Self {
-        let modules = crate::modules::build_app_modules();
-
         let config = crate::core::config::AppConfig::load();
 
         let state = GlobalState {
@@ -61,8 +65,19 @@ impl MyApp {
         let sysinfo_stop = Arc::new(AtomicBool::new(false));
 
         Self {
-            modules,
-            current_index: 0,
+            terminal: Terminal::new(),
+            terminal_layout: ThreePanelLayout::new(
+                0.25,
+                0.20,
+                SplitterLabels {
+                    a_min: "控制面板已达最小宽度",
+                    a_max: "数据区域已达最小宽度",
+                    c_min: "发送区已达最小高度",
+                    c_max: "接收区已达最小高度",
+                },
+            ),
+            settings: SettingsModule::new(),
+            settings_open: false,
 
             event_tx,
             event_rx,
@@ -259,9 +274,7 @@ impl eframe::App for MyApp {
 
         let current_time = ctx.input(|i| i.time);
 
-        for module in &mut self.modules {
-            module.poll(&self.event_tx);
-        }
+        self.terminal.handle_background_events(&self.event_tx);
 
         // 1. 处理通知消息过期
         self.toasts.retain(|t| {
@@ -643,10 +656,7 @@ impl eframe::App for MyApp {
                         let min_x = max_x - (base_btn_radius * 2.0 + btn_spacing);
                         let settings_x = min_x - (base_btn_radius * 2.0 + btn_spacing) - 16.;
                         painter.vline((min_x+settings_x)*0.5,center_y-9.0..=center_y+9.,egui::Stroke::new(1.,text_color.gamma_multiply(0.14)));
-                        let ai_x = settings_x - (base_btn_radius * 2.0 + btn_spacing);
-
                         let buttons = [
-                            (ai_x, theme.btn_ai_bg, theme.btn_ai_icon, WindowButton::AI),
                             (
                                 settings_x,
                                 theme.btn_set_bg,
@@ -681,7 +691,6 @@ impl eframe::App for MyApp {
                                 egui::Rect::from_center_size(btn_center, egui::Vec2::splat(hit_size));
                             let label = match btn_type {
                                 WindowButton::Settings => "设置",
-                                WindowButton::AI => "AI 助手（开发中）",
                                 WindowButton::Close => "关闭",
                                 WindowButton::Minimize => "最小化",
                                 WindowButton::Maximize if is_maximized => "还原",
@@ -706,9 +715,8 @@ impl eframe::App for MyApp {
 
                             let focus_radius = theme.control_radius(btn_rect.size());
                             let icon = btn_type.icon(is_maximized);
-                            if matches!(btn_type, WindowButton::Settings | WindowButton::AI) {
-                                let active = *btn_type == WindowButton::Settings
-                                    && self.modules[self.current_index].id() == "settings";
+                            if *btn_type == WindowButton::Settings {
+                                let active = self.settings_open;
                                 let highlight = if active || response.has_focus() {
                                     1.0
                                 } else {
@@ -764,36 +772,7 @@ impl eframe::App for MyApp {
                                         ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
                                     }
                                     WindowButton::Settings => {
-                                        let old_module = self
-                                            .modules
-                                            .get(self.current_index)
-                                            .map(|m| m.name())
-                                            .unwrap_or("unknown");
-                                        let settings_index = self.modules.iter().position(|m| m.id() == "settings");
-                                        if let Some(si) = settings_index {
-                                            if self.current_index == si {
-                                                self.current_index = 0;
-                                            } else {
-                                                self.current_index = si;
-                                            }
-                                        }
-                                        let new_module = self
-                                            .modules
-                                            .get(self.current_index)
-                                            .map(|m| m.name())
-                                            .unwrap_or("unknown");
-                                        tracing::info!(
-                                            target: "navigation",
-                                            action = "module_switched",
-                                            from = %old_module,
-                                            to = %new_module,
-                                        );
-                                    }
-                                    WindowButton::AI => {
-                                        let _ = self.event_tx.try_send(AppEvent::ToastRequest {
-                                            text: "AI 助手正在开发中".to_string(),
-                                            is_error: false,
-                                        });
+                                        self.settings_open = !self.settings_open;
                                     }
                                 }
                             }
@@ -1001,17 +980,15 @@ impl eframe::App for MyApp {
                             sandbox_ui.set_clip_rect(safe_content_rect);
                             sandbox_ui.set_opacity(ui_alpha_factor);
 
-                            // 业务内容层
-                            if let Some(module) = self.modules.get_mut(self.current_index) {
-                                module.show_content(sandbox_ui, &self.state, &self.event_tx);
+                            if self.settings_open {
+                                self.settings.show_content(sandbox_ui, &self.state, &self.event_tx);
                             } else {
-                                sandbox_ui.centered_and_justified(|ui| {
-                                    ui.label(
-                                        egui::RichText::new("没有任何业务模块可用")
-                                            .size(24.0)
-                                            .color(text_color),
-                                    );
-                                });
+                                self.terminal.show_content(
+                                    sandbox_ui,
+                                    &self.state,
+                                    &self.event_tx,
+                                    &mut self.terminal_layout,
+                                );
                             }
                         },
                     );
@@ -1034,19 +1011,10 @@ impl eframe::App for MyApp {
                         egui::UiBuilder::new().max_rect(status_bar_rect),
                         |status_ui| {
                             status_ui.set_opacity(ui_alpha_factor);
-                            let module = &self.modules[self.current_index];
-                            let selected = match module.id() {
-                                "dashboard" => Some(0),
-                                "terminal" => Some(1),
-                                _ => None,
-                            };
-                            if let Some(tab)=crate::components::controls::status(status_ui,theme,status_bar_rect,module.status_bar_hint(),selected,self.cpu_usage,self.mem_usage) {
-                                let id = ["dashboard","terminal"][tab];
-                                if let Some(index)=self.modules.iter().position(|m|m.id()==id) {
-                                    self.current_index=index;
-                                    ctx.request_repaint();
-                                }
-                            }
+                            crate::components::controls::status(
+                                status_ui, theme, status_bar_rect, self.terminal.status_bar_hint(),
+                                self.cpu_usage, self.mem_usage,
+                            );
                         },
                     );
                 }
@@ -1199,9 +1167,7 @@ impl eframe::App for MyApp {
                 tracing::error!(action = "config_save_on_exit_failed", message = %msg);
             }
         }
-        for module in &mut self.modules {
-            module.on_exit();
-        }
+        self.terminal.on_exit();
     }
 }
 

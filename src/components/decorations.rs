@@ -6,7 +6,6 @@ pub enum WindowButton {
     Maximize,
     Minimize,
     Settings,
-    AI,
 }
 
 impl WindowButton {
@@ -17,7 +16,6 @@ impl WindowButton {
             Self::Maximize => Icon::Maximize,
             Self::Minimize => Icon::Minimize,
             Self::Settings => Icon::Settings,
-            Self::AI => Icon::Ai,
         }
     }
 }
@@ -48,8 +46,7 @@ mod tests {
         set.insert(WindowButton::Maximize);
         set.insert(WindowButton::Minimize);
         set.insert(WindowButton::Settings);
-        set.insert(WindowButton::AI);
-        assert_eq!(set.len(), 5);
+        assert_eq!(set.len(), 4);
     }
 
     #[test]
@@ -58,7 +55,6 @@ mod tests {
         assert!(WindowButton::Maximize == WindowButton::Maximize);
         assert!(WindowButton::Minimize == WindowButton::Minimize);
         assert!(WindowButton::Settings == WindowButton::Settings);
-        assert!(WindowButton::AI == WindowButton::AI);
         assert!(WindowButton::Close != WindowButton::Maximize);
     }
 
@@ -69,16 +65,14 @@ mod tests {
             WindowButton::Maximize,
             WindowButton::Minimize,
             WindowButton::Settings,
-            WindowButton::AI,
         ];
-        assert_eq!(variants.len(), 5);
+        assert_eq!(variants.len(), 4);
         for v in variants {
             assert!(
                 matches!(v, WindowButton::Close)
                     || matches!(v, WindowButton::Maximize)
                     || matches!(v, WindowButton::Minimize)
                     || matches!(v, WindowButton::Settings)
-                    || matches!(v, WindowButton::AI)
             );
         }
     }

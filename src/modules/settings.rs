@@ -1,6 +1,5 @@
 use crate::components::{controls, icons::Icon};
 use crate::core::events::AppEvent;
-use crate::core::module::AppModule;
 use crate::core::state::GlobalState;
 use crate::core::theme::ThemeConfig;
 use eframe::egui;
@@ -106,16 +105,8 @@ fn setting_icon(ui: &mut egui::Ui, theme: &ThemeConfig, icon: Icon) {
     icon.paint(ui.painter(), rect.center(), 20.0, theme.logo_color);
 }
 
-impl AppModule for SettingsModule {
-    fn id(&self) -> &str {
-        "settings"
-    }
-
-    fn name(&self) -> &str {
-        "系统设置"
-    }
-
-    fn show_content(
+impl SettingsModule {
+    pub fn show_content(
         &mut self,
         ui: &mut egui::Ui,
         state: &GlobalState,
@@ -276,7 +267,10 @@ mod tests {
         assert_eq!(module.local_theme.name, theme.name);
         assert!(matches!(
             app_rx.try_recv().unwrap(),
-            AppEvent::ToastRequest { is_error: false, .. }
+            AppEvent::ToastRequest {
+                is_error: false,
+                ..
+            }
         ));
     }
 
@@ -302,7 +296,6 @@ mod tests {
     #[test]
     fn test_settings_module_initialization() {
         let module = SettingsModule::new();
-        assert_eq!(module.name(), "系统设置");
         assert!(module.needs_sync);
         assert_eq!(module.local_drag_transparent_enabled, true);
     }
@@ -319,18 +312,6 @@ mod tests {
     fn test_settings_theme_receiver_initially_none() {
         let module = SettingsModule::new();
         assert!(module.theme_receiver.is_none());
-    }
-
-    #[test]
-    fn test_settings_status_bar_hint() {
-        let module = SettingsModule::new();
-        assert_eq!(module.status_bar_hint(), "就绪");
-    }
-
-    #[test]
-    fn test_settings_on_exit_default() {
-        let mut module = SettingsModule::new();
-        module.on_exit();
     }
 
     #[test]
