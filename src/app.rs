@@ -351,12 +351,16 @@ impl eframe::App for MyApp {
             };
             visuals.panel_fill = egui::Color32::TRANSPARENT;
 
-            let theme_rounding = egui::CornerRadius::same(theme.ui_rounding.min(8));
+            let theme_rounding = egui::CornerRadius::same(theme.ui_rounding);
             visuals.widgets.noninteractive.corner_radius = theme_rounding;
             visuals.widgets.inactive.corner_radius = theme_rounding;
             visuals.widgets.hovered.corner_radius = theme_rounding;
             visuals.widgets.active.corner_radius = theme_rounding;
             visuals.widgets.open.corner_radius = theme_rounding;
+            visuals.window_corner_radius = egui::CornerRadius::same(theme.panel_radius());
+            visuals.menu_corner_radius = theme_rounding;
+            visuals.window_fill = theme.title_bg_color;
+            visuals.window_stroke = crate::components::controls::line(theme);
 
             let widget_bg = theme.widget_bg_color;
             visuals.extreme_bg_color = widget_bg;
@@ -503,12 +507,12 @@ impl eframe::App for MyApp {
 
         let title_h_f32 = theme.title_bar_height as f32;
         let max_allowed_radius = title_h_f32 / 2.0;
-        let actual_corner_radius = if is_fullscreen_mode {
-            0.0
+        let actual_corner_radius_u8 = if is_fullscreen_mode {
+            0
         } else {
-            max_allowed_radius * theme.corner_proportion
+            (max_allowed_radius * theme.corner_proportion.clamp(0.0, 1.0)).round() as u8
         };
-        let actual_corner_radius_u8 = actual_corner_radius.round() as u8;
+        let actual_corner_radius = f32::from(actual_corner_radius_u8);
 
         let safe_spread = theme.shadow_spread.min(SHADOW_MARGIN as u32);
         let safe_blur = theme
@@ -807,20 +811,19 @@ impl eframe::App for MyApp {
                     false
                 };
 
-                if title_interact.double_clicked() && !is_hovering_buttons {
+                let pointer_on_window = ctx
+                    .pointer_interact_pos()
+                    .is_some_and(|pos| !is_in_ghost_corner(pos));
+                if title_interact.double_clicked() && !is_hovering_buttons && pointer_on_window {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
                 }
 
-                if title_interact.drag_started() && !is_hovering_buttons && !is_hovering_resize_edge
-                {
-                    self.is_dragging_window = true;
-                }
-
-                if title_interact.dragged() && !is_hovering_buttons && !is_hovering_resize_edge {
-                    if let Some(pointer_pos) = ctx.pointer_interact_pos() {
-                        if !is_in_ghost_corner(pointer_pos) {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                        }
+                if pointer_on_window && !is_hovering_buttons && !is_hovering_resize_edge {
+                    if title_interact.drag_started() {
+                        self.is_dragging_window = true;
+                    }
+                    if title_interact.dragged() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                     }
                 }
 
@@ -1051,7 +1054,7 @@ impl eframe::App for MyApp {
                             ui.set_max_width(toast_max_width);
                             egui::Frame::NONE
                                 .inner_margin(egui::Margin::symmetric(20, 12))
-                                .corner_radius(theme.ui_rounding)
+                                .corner_radius(theme.panel_radius())
                                 .fill(toast_bg)
                                 .shadow(eframe::epaint::Shadow {
                                     offset: [0, 4],

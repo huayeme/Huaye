@@ -39,12 +39,30 @@ impl AppConfig {
     /// 启动时加载配置
     pub fn load() -> Self {
         let path = Self::get_config_path();
-        if let Ok(content) = fs::read_to_string(&path) {
-            if let Ok(config) = serde_json::from_str(&content) {
-                return config;
-            }
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|content| Self::from_saved_json(&content).ok())
+            .unwrap_or_default()
+    }
+
+    fn from_saved_json(content: &str) -> serde_json::Result<Self> {
+        let mut config: Self = serde_json::from_str(content)?;
+        let new_stock_theme = ThemeConfig::default();
+        let old_radii = (config.theme.ui_rounding, config.theme.corner_proportion);
+
+        // 只更新与往版预设完全相同的样式，保留自定义主题和窗口行为。
+        if [(12, 0.60), (20, 0.92)].contains(&old_radii)
+            && config.theme
+                == (ThemeConfig {
+                    ui_rounding: old_radii.0,
+                    corner_proportion: old_radii.1,
+                    ..new_stock_theme.clone()
+                })
+        {
+            config.theme = new_stock_theme;
         }
-        Self::default()
+
+        Ok(config)
     }
 
     /// 保存配置到本地，返回错误信息（如有）
@@ -70,6 +88,35 @@ mod tests {
 
         let deserialized: AppConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(deserialized.theme.name, "极简纯白");
+    }
+
+    #[test]
+    fn saved_stock_radii_use_current_defaults_without_resetting_window_behavior() {
+        for (ui_rounding, corner_proportion) in [(12, 0.60), (20, 0.92)] {
+            let old = AppConfig {
+                theme: ThemeConfig {
+                    ui_rounding,
+                    corner_proportion,
+                    ..ThemeConfig::default()
+                },
+                drag_transparent_enabled: false,
+            };
+            let json = serde_json::to_string(&old).unwrap();
+            let saved = AppConfig::from_saved_json(&json).unwrap();
+            assert!(saved.theme == ThemeConfig::default());
+            assert!(!saved.drag_transparent_enabled);
+        }
+    }
+
+    #[test]
+    fn saved_custom_theme_preserves_explicit_radii() {
+        let mut old = AppConfig::default();
+        old.theme.ui_rounding = 20;
+        old.theme.corner_proportion = 0.92;
+        old.theme.body_font_size = 19;
+        let json = serde_json::to_string(&old).unwrap();
+        let saved = AppConfig::from_saved_json(&json).unwrap();
+        assert!(saved.theme == old.theme);
     }
 
     #[test]

@@ -2,7 +2,7 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 
 // ==========================================
-// 🌟 魔法核心配置区 (物理常量，不可变)
+// 窗口与控件常量
 // ==========================================
 pub const MIN_VISUAL_WIDTH: f32 = 320.0;
 pub const MIN_VISUAL_HEIGHT: f32 = 240.0;
@@ -30,7 +30,7 @@ pub const PEEK_BORDER_MIN_WIDTH: f32 = 1.5;
 pub const UI_FADE_THRESHOLD: f32 = 0.01;
 
 // ==========================================
-// ✨ 序列化魔法：内存存 Color32，JSON 存 Hex
+// 内存中的 Color32 在 JSON 中存为十六进制
 // ==========================================
 pub mod color_hex {
     use eframe::egui::Color32;
@@ -117,6 +117,17 @@ pub struct ThemeConfig {
     pub btn_ai_icon: egui::Color32,
 }
 
+impl ThemeConfig {
+    pub fn panel_radius(&self) -> u8 {
+        // 外层圆角沿着内层留白放大，限制增量以保留面板的直边。
+        self.ui_rounding.saturating_add(self.ui_rounding.min(8))
+    }
+
+    pub fn control_radius(&self, size: egui::Vec2) -> u8 {
+        self.ui_rounding.min((size.min_elem() / 2.0) as u8)
+    }
+}
+
 impl Default for ThemeConfig {
     fn default() -> Self {
         Self {
@@ -132,14 +143,14 @@ impl Default for ThemeConfig {
             widget_bg_color: egui::Color32::from_rgb(241, 244, 249),
 
             bg_opacity: 1.0,
-            corner_proportion: 0.60,
+            corner_proportion: 0.72,
             shadow_intensity: 1.0,
             title_bar_height: 50,
             shadow_blur: 12,
             shadow_spread: 1,
             border_thickness: 1,
 
-            ui_rounding: 12,
+            ui_rounding: 8,
             ui_spacing: 12.0,
             heading_font_size: 17,
             body_font_size: 14,
@@ -168,7 +179,24 @@ mod tests {
         assert_eq!(default_theme.name, "极简纯白");
         assert_eq!(default_theme.is_dark, false);
         assert_eq!(default_theme.title_bar_height, 50);
-        assert_eq!(default_theme.ui_rounding, 12);
+        assert_eq!(default_theme.ui_rounding, 8);
+        assert_eq!(default_theme.corner_proportion, 0.72);
+    }
+
+    #[test]
+    fn control_radii_fit_their_bounds_and_follow_the_theme() {
+        let mut theme = ThemeConfig::default();
+        assert_eq!(theme.panel_radius(), 16);
+        assert_eq!(theme.control_radius(egui::vec2(116.0, 28.0)), 8);
+        assert_eq!(theme.control_radius(egui::vec2(10.0, 28.0)), 5);
+
+        theme.ui_rounding = 4;
+        assert_eq!(theme.panel_radius(), 8);
+        assert_eq!(theme.control_radius(egui::vec2(116.0, 28.0)), 4);
+
+        theme.ui_rounding = 0;
+        assert_eq!(theme.panel_radius(), 0);
+        assert_eq!(theme.control_radius(egui::vec2(116.0, 28.0)), 0);
     }
 
     #[test]
@@ -243,6 +271,8 @@ mod tests {
         assert_eq!(parsed_theme.is_dark, true);
         assert_eq!(parsed_theme.bg_opacity, 0.8);
         assert_eq!(parsed_theme.title_bar_height, 40);
+        assert_eq!(parsed_theme.ui_rounding, 4);
+        assert_eq!(parsed_theme.corner_proportion, 0.5);
 
         // 验证自定义颜色反序列化是否生效 (16进制解析)
         assert_eq!(

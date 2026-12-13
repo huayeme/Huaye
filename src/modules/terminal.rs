@@ -632,7 +632,7 @@ impl Terminal {
         } else {
             t.logo_color
         })
-        .corner_radius(9);
+        .corner_radius(t.control_radius(egui::vec2(width, 36.)));
         if ui
             .add_sized([width, 36.], connect)
             .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -917,7 +917,7 @@ impl Terminal {
                 } else {
                     t.widget_bg_color
                 })
-                .corner_radius(8),
+                .corner_radius(t.control_radius(send_rect.size())),
             );
         if (response.clicked() || enter) && can_send {
             self.send_data(tx);
@@ -955,7 +955,7 @@ impl Terminal {
                 }
                 ui.painter().rect(
                     rect,
-                    t.ui_rounding,
+                    t.panel_radius(),
                     t.title_bg_color.gamma_multiply(t.bg_opacity),
                     controls::line(t),
                     egui::StrokeKind::Inside,

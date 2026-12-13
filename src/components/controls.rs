@@ -173,21 +173,46 @@ pub fn segments(
     width: f32,
 ) -> Option<usize> {
     let (r, _) = ui.allocate_exact_size(vec2(width, 28.), Sense::hover());
-    ui.painter().rect_filled(r, 8, t.widget_bg_color);
+    let radius = t.control_radius(r.size());
+    ui.painter().rect_filled(r, radius, t.widget_bg_color);
+    let inset = 2;
+    let item_radius = radius.saturating_sub(inset);
     let mut clicked = None;
     for (i, label) in labels.iter().enumerate() {
         let half = width / 2.;
         let item = Rect::from_min_size(r.min + vec2(half * i as f32, 0.), vec2(half, r.height()))
-            .shrink(2.);
+            .shrink(f32::from(inset));
         let resp = ui
             .interact(item, ui.scope_id().with(("segment", label)), Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
         let active = selected == Some(i);
+        resp.widget_info(|| {
+            egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), active, *label)
+        });
         if active {
-            ui.painter()
-                .rect(item, 6, t.title_bg_color, line(t), StrokeKind::Outside);
+            ui.painter().rect(
+                item,
+                item_radius,
+                t.title_bg_color,
+                line(t),
+                StrokeKind::Inside,
+            );
         }
-        let color = if active || resp.hovered() {
+        let pressed = resp.is_pointer_button_down_on();
+        if pressed || (resp.hovered() && !active) {
+            let alpha = if pressed { 0.14 } else { 0.07 };
+            ui.painter()
+                .rect_filled(item, item_radius, t.logo_color.gamma_multiply(alpha));
+        }
+        if resp.has_focus() {
+            ui.painter().rect_stroke(
+                item,
+                item_radius,
+                Stroke::new(1., t.logo_color),
+                StrokeKind::Inside,
+            );
+        }
+        let color = if active || resp.hovered() || resp.has_focus() {
             t.logo_color
         } else {
             muted(t)
@@ -240,7 +265,7 @@ pub fn status(
     let cy = r.center().y;
     ui.painter().rect(
         r,
-        t.ui_rounding,
+        t.panel_radius(),
         t.title_bg_color.gamma_multiply(t.bg_opacity),
         line(t),
         StrokeKind::Inside,
