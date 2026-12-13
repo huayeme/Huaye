@@ -1,10 +1,13 @@
-use crate::core::theme::ThemeConfig;
+use super::{read_portable_file, theme::ThemeConfig};
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+const CONFIG_FILE: &str = "comet_config.json";
+const LEGACY_CONFIG_FILE: &str = "huaye_config.json";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DisplayMode {
@@ -92,16 +95,32 @@ impl Default for AppConfig {
 impl AppConfig {
     /// 获取绿色配置文件的路径 (存放在当前 exe 目录下)
     fn get_config_path() -> PathBuf {
-        program_directory().join("huaye_config.json")
+        program_directory().join(CONFIG_FILE)
     }
 
     /// 启动时加载配置
     pub fn load() -> Self {
-        let path = Self::get_config_path();
-        fs::read_to_string(path)
-            .ok()
-            .and_then(|content| Self::from_saved_json(&content).ok())
-            .unwrap_or_default()
+        Self::load_from(&Self::get_config_path()).unwrap_or_else(|error| {
+            tracing::warn!("{error}");
+            Self::default()
+        })
+    }
+
+    fn load_from(path: &Path) -> Result<Self, String> {
+        let read = |path: &Path| {
+            let content = read_portable_file(path, |path| fs::read_to_string(path))
+                .map_err(|error| format!("配置读取失败（{}）: {error}", path.display()))?;
+            content
+                .map(|content| {
+                    Self::from_saved_json(&content)
+                        .map_err(|error| format!("配置格式无效（{}）: {error}", path.display()))
+                })
+                .transpose()
+        };
+        if let Some(config) = read(path)? {
+            return Ok(config);
+        }
+        Ok(read(&path.with_file_name(LEGACY_CONFIG_FILE))?.unwrap_or_default())
     }
 
     fn from_saved_json(content: &str) -> serde_json::Result<Self> {
@@ -138,10 +157,19 @@ impl AppConfig {
 
 fn replace_config(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let (target, permissions) = match fs::symlink_metadata(path) {
-        Ok(_) => {
+        Ok(metadata) => {
             // Preserve an existing symlink by replacing the resolved file in its
             // own directory. A dangling link is reported without replacing it.
             let target = fs::canonicalize(path)?;
+            if metadata.file_type().is_symlink()
+                && fs::canonicalize(path.with_file_name(LEGACY_CONFIG_FILE))
+                    .is_ok_and(|legacy| legacy == target)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "新配置文件链接到旧配置文件",
+                ));
+            }
             let current = OpenOptions::new().write(true).open(&target)?;
             let permissions = current.metadata()?.permissions();
             if permissions.readonly() {
@@ -159,7 +187,7 @@ fn replace_config(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let (temporary, mut file) = loop {
         let suffix = NEXT_TEMPORARY.fetch_add(1, Ordering::Relaxed);
         let temporary = target.with_file_name(format!(
-            ".huaye-config-{}-{suffix}.pending",
+            ".comet-config-{}-{suffix}.pending",
             std::process::id()
         ));
         match OpenOptions::new()
@@ -270,7 +298,7 @@ mod tests {
             program_directory().join("保存记录")
         );
 
-        let absolute = std::env::temp_dir().join("花也 串口");
+        let absolute = std::env::temp_dir().join("Comet 串口");
         preferences.directory = format!("  \"{}\"  ", absolute.display());
         assert_eq!(preferences.directory_path(), absolute);
     }
@@ -308,18 +336,37 @@ mod tests {
     #[test]
     fn test_get_config_path_format() {
         let path = AppConfig::get_config_path();
-        assert!(path.to_string_lossy().ends_with("huaye_config.json"));
+        assert_eq!(path.file_name().unwrap(), CONFIG_FILE);
     }
 
     #[test]
-    fn test_load_non_existent_file() {
-        // 当配置文件不存在或异常时，应该返回默认配置而不崩溃
-        let dummy_path = std::env::temp_dir().join("huaye_test_nonexistent.json");
-        let _ = fs::remove_file(&dummy_path); // 确保不存在
-
-        let config = AppConfig::default(); // default logic is inside load() if read fails
-
-        assert_eq!(config.theme.name, "极简纯白");
+    fn new_config_takes_priority_and_saving_preserves_the_legacy_file() {
+        let path = config_test_path("rename");
+        let legacy = path.with_file_name(LEGACY_CONFIG_FILE);
+        assert!(
+            AppConfig::load_from(&path)
+                .unwrap()
+                .drag_transparent_enabled
+        );
+        let original = br#"{"drag_transparent_enabled":false}"#;
+        fs::write(&legacy, original).unwrap();
+        let mut config = AppConfig::load_from(&path).unwrap();
+        assert!(!config.drag_transparent_enabled);
+        assert!(!path.exists());
+        config.drag_transparent_enabled = true;
+        config.save_to(&path).unwrap();
+        assert!(
+            AppConfig::load_from(&path)
+                .unwrap()
+                .drag_transparent_enabled
+        );
+        assert_eq!(fs::read(&legacy).unwrap(), original);
+        fs::write(&path, b"invalid").unwrap();
+        let error = AppConfig::load_from(&path).err().unwrap();
+        assert!(error.contains(CONFIG_FILE));
+        assert_eq!(fs::read(&legacy).unwrap(), original);
+        fs::remove_file(legacy).unwrap();
+        remove_config_test_path(&path);
     }
 
     #[test]
@@ -365,7 +412,7 @@ mod tests {
             .join("target/config-tests")
             .join(format!("{test}-{}", std::process::id()));
         fs::create_dir_all(&directory).unwrap();
-        directory.join("huaye_config.json")
+        directory.join(CONFIG_FILE)
     }
 
     fn remove_config_test_path(path: &Path) {

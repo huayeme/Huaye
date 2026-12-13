@@ -34,7 +34,7 @@ jobs:
 
       # 4. 执行交叉编译 (生成 Release 版本的 .exe)
       - name: Build for Windows
-        run: cargo build --release --target x86_64-pc-windows-gnu
+        run: cargo build --locked --release --target x86_64-pc-windows-gnu
 
       - name: Include MingCute license and source information
         run: |
@@ -47,7 +47,9 @@ jobs:
       - name: Upload Windows Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: windows-executable
+          name: Comet-windows-x86_64
           path: |
-            target/x86_64-pc-windows-gnu/release/*.exe
+            target/x86_64-pc-windows-gnu/release/comet.exe
             target/x86_64-pc-windows-gnu/release/MingCute-LICENSE.txt
+            LICENSE
+          if-no-files-found: error

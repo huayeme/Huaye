@@ -6,6 +6,8 @@ use std::path::PathBuf;
 use tracing_subscriber::fmt::writer::MakeWriterExt;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
+const LOG_PREFIX: &str = "comet_";
+
 /// 初始化纯绿色本地日志系统与全局崩溃遥测
 /// 返回的 WorkerGuard 必须在 main 函数中持有，否则非阻塞日志写入器会被提前关闭
 pub fn init(event_tx: Sender<AppEvent>) -> tracing_appender::non_blocking::WorkerGuard {
@@ -26,12 +28,12 @@ pub fn init(event_tx: Sender<AppEvent>) -> tracing_appender::non_blocking::Worke
         let _ = fs::create_dir_all(&log_dir);
     }
 
-    // 清理超过 7 天的旧日志文件
+    // 只清理 Comet 生成且超过 7 天的运行日志。
     cleanup_old_logs(&log_dir, 7);
 
     let now = chrono::Local::now();
     let pid = std::process::id();
-    let log_filename = format!("huaye_{}_{}.log", now.format("%Y%m%d_%H%M%S"), pid);
+    let log_filename = format!("{LOG_PREFIX}{}_{pid}.log", now.format("%Y%m%d_%H%M%S"));
 
     let file_appender = tracing_appender::rolling::never(log_dir, log_filename);
     let (non_blocking, _guard) = tracing_appender::non_blocking(file_appender);
@@ -97,7 +99,11 @@ fn cleanup_old_logs(log_dir: &std::path::Path, max_age_days: u64) {
 
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("log") {
+        let name = entry.file_name();
+        if !name
+            .to_str()
+            .is_some_and(|name| name.starts_with(LOG_PREFIX) && name.ends_with(".log"))
+        {
             continue;
         }
         if let Ok(meta) = path.metadata() {
@@ -110,4 +116,31 @@ fn cleanup_old_logs(log_dir: &std::path::Path, max_age_days: u64) {
 }
 
 #[cfg(test)]
-mod tests {}
+mod tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn cleanup_only_removes_expired_comet_logs() {
+        let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/log-tests")
+            .join(std::process::id().to_string());
+        fs::create_dir_all(&directory).unwrap();
+        let expired = directory.join("comet_20210101_120000_123.log");
+        let recent = directory.join("comet_20210109_120000_123.log");
+        let previous = directory.join("previous_20210101_120000_123.log");
+        let old_time = SystemTime::now() - Duration::from_secs(8 * 24 * 3600);
+        for path in [&expired, &previous] {
+            fs::File::create(path)
+                .unwrap()
+                .set_modified(old_time)
+                .unwrap();
+        }
+        fs::File::create(&recent).unwrap();
+        cleanup_old_logs(&directory, 7);
+        assert!(!expired.exists());
+        fs::remove_file(previous).unwrap();
+        fs::remove_file(recent).unwrap();
+        fs::remove_dir(directory).unwrap();
+    }
+}

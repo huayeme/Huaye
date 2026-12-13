@@ -132,7 +132,7 @@ fn spawn_save(
 ) -> Result<flume::Receiver<SaveResult>, String> {
     let (tx, rx) = flume::bounded(1);
     std::thread::Builder::new()
-        .name("huaye-config-save".to_owned())
+        .name("comet-config-save".to_owned())
         .spawn(move || {
             let _ = tx.try_send(save());
             if let Some(ctx) = ctx {

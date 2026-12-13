@@ -600,7 +600,7 @@ mod tests {
                 .unwrap();
             writer
                 .write(
-                    &packet(CaptureDirection::Tx, "花也".as_bytes()),
+                    &packet(CaptureDirection::Tx, "串口".as_bytes()),
                     now,
                     &mut unrestricted,
                 )
@@ -614,14 +614,14 @@ mod tests {
             assert_eq!(log.exists(), readable);
             if raw {
                 assert_eq!(fs::read(rx).unwrap(), data);
-                assert_eq!(fs::read(tx).unwrap(), "花也".as_bytes());
+                assert_eq!(fs::read(tx).unwrap(), "串口".as_bytes());
             }
             if readable {
                 let text = fs::read_to_string(log).unwrap();
                 let lines: Vec<_> = text.lines().collect();
                 assert_eq!(lines.len(), 2);
                 assert!(lines[0].ends_with(r"] RX \x00\xFF\r\n\\"));
-                assert!(lines[1].ends_with("] TX 花也"));
+                assert!(lines[1].ends_with("] TX 串口"));
                 assert_eq!(&lines[0][20..21], ".");
                 assert!(lines[0][21..24].bytes().all(|b| b.is_ascii_digit()));
             }

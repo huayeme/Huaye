@@ -1,11 +1,13 @@
-use crate::core::config::DisplayMode;
+use super::{config::DisplayMode, read_portable_file};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 pub const MAX_COMMANDS: usize = 128;
 const MAX_BOOK_BYTES: u64 = 4 * 1024 * 1024;
+const COMMANDS_FILE: &str = "comet_commands.json";
+const LEGACY_COMMANDS_FILE: &str = "huaye_commands.json";
 
 #[derive(Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct StoredCommand {
@@ -17,6 +19,7 @@ pub struct StoredCommand {
 pub struct CommandStore {
     path: PathBuf,
     snapshot: Option<Vec<u8>>,
+    legacy_snapshot: Option<Vec<u8>>,
     pub entries: Vec<StoredCommand>,
 }
 
@@ -24,15 +27,21 @@ impl CommandStore {
     pub fn open() -> Result<Self, String> {
         let path = std::env::current_exe()
             .map_err(|err| err.to_string())?
-            .with_file_name("huaye_commands.json");
+            .with_file_name(COMMANDS_FILE);
         Self::load(path)
     }
 
     fn load(path: PathBuf) -> Result<Self, String> {
         let snapshot = read_existing(&path)?;
+        let legacy_snapshot = if snapshot.is_none() {
+            read_existing(&path.with_file_name(LEGACY_COMMANDS_FILE))?
+        } else {
+            None
+        };
         let entries: Vec<StoredCommand> = snapshot
-            .as_deref()
-            .map(serde_json::from_slice)
+            .as_ref()
+            .or(legacy_snapshot.as_ref())
+            .map(|bytes| serde_json::from_slice(bytes))
             .transpose()
             .map_err(|err| format!("常用命令文件格式无效: {err}"))?
             .unwrap_or_default();
@@ -42,6 +51,7 @@ impl CommandStore {
         Ok(Self {
             path,
             snapshot,
+            legacy_snapshot,
             entries,
         })
     }
@@ -65,7 +75,11 @@ impl CommandStore {
         // 同目录的待写文件也用于协调并行保存，提交前再校验读取到的版本。
         file.try_lock()
             .map_err(|err| format!("常用命令正在保存，请重试: {err}"))?;
-        if read_existing(&self.path)? != self.snapshot {
+        if read_existing(&self.path)? != self.snapshot
+            || (self.snapshot.is_none()
+                && read_existing(&self.path.with_file_name(LEGACY_COMMANDS_FILE))?
+                    != self.legacy_snapshot)
+        {
             return Err("常用命令已在其他窗口中修改，请重新打开面板后再编辑".to_owned());
         }
         file.set_len(0)
@@ -75,15 +89,16 @@ impl CommandStore {
             .map_err(|err| format!("常用命令保存失败: {err}"))?;
         self.entries = entries;
         self.snapshot = Some(bytes);
+        self.legacy_snapshot = None;
         Ok(())
     }
 }
 
 fn read_existing(path: &Path) -> Result<Option<Vec<u8>>, String> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err.to_string()),
+    let Some(file) = read_portable_file(path, |path| File::open(path))
+        .map_err(|err| format!("无法读取 {}: {err}", path.display()))?
+    else {
+        return Ok(None);
     };
     let mut bytes = Vec::new();
     file.take(MAX_BOOK_BYTES + 1)
@@ -101,7 +116,7 @@ mod tests {
 
     #[test]
     fn commands_round_trip_and_conflicting_instances_keep_the_saved_version() {
-        let path = std::env::temp_dir().join(format!("huaye-commands-{}.json", std::process::id()));
+        let path = command_test_path("concurrent");
         let mut current = CommandStore::load(path.clone()).unwrap();
         let mut stale = CommandStore::load(path.clone()).unwrap();
         let command = StoredCommand {
@@ -114,7 +129,44 @@ mod tests {
         assert!(stale.save(Vec::new()).is_err());
         current.save(Vec::new()).unwrap();
         assert!(CommandStore::load(path.clone()).unwrap().entries.is_empty());
-        let _ = fs::remove_file(&path);
-        let _ = fs::remove_file(path.with_extension("json.pending"));
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn legacy_commands_are_read_once_and_never_overwritten() {
+        let path = command_test_path("rename");
+        let legacy = path.with_file_name(LEGACY_COMMANDS_FILE);
+        let original = br#"[{"name":"old","content":"01 FE","format":"Hex"}]"#;
+        let updated = br#"[{"name":"updated","content":"02 FE","format":"Hex"}]"#;
+        fs::write(&legacy, original).unwrap();
+
+        let mut stale = CommandStore::load(path.clone()).unwrap();
+        assert_eq!(stale.entries[0].name, "old");
+        assert!(!path.exists());
+        fs::write(&legacy, updated).unwrap();
+        assert!(stale.save(Vec::new()).is_err());
+        assert!(!path.exists());
+
+        let mut current = CommandStore::load(path.clone()).unwrap();
+        assert_eq!(current.entries[0].name, "updated");
+        current.save(Vec::new()).unwrap();
+        assert!(CommandStore::load(path.clone()).unwrap().entries.is_empty());
+        assert_eq!(fs::read(&legacy).unwrap(), updated);
+        fs::write(&path, b"invalid").unwrap();
+        assert!(CommandStore::load(path.clone()).is_err());
+        assert_eq!(fs::read(&legacy).unwrap(), updated);
+
+        fs::remove_file(&path).unwrap();
+        fs::remove_file(legacy).unwrap();
+        fs::remove_dir(path.parent().unwrap()).unwrap();
+    }
+
+    fn command_test_path(test: &str) -> PathBuf {
+        let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/command-tests")
+            .join(format!("{test}-{}", std::process::id()));
+        fs::create_dir_all(&directory).unwrap();
+        directory.join(COMMANDS_FILE)
     }
 }

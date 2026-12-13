@@ -191,7 +191,7 @@ impl SerialWorker {
             app_events: app_events.clone(),
         });
         let thread = std::thread::Builder::new()
-            .name("huaye-serial".to_owned())
+            .name("comet-serial".to_owned())
             .spawn(move || {
                 serve_port(
                     builder.open(),

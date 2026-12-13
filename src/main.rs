@@ -60,7 +60,7 @@ fn main() -> Result<(), eframe::Error> {
     };
 
     eframe::run_native(
-        "花也 · 串口工作台",
+        "Comet · 串口工作台",
         options,
         Box::new(|cc| {
             // egui-winit 默认给无边框窗口加矩形阴影，和自绘的圆角阴影冲突。

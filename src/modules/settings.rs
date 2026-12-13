@@ -53,7 +53,7 @@ impl SettingsModule {
         std::thread::spawn(move || {
             let path = rfd::FileDialog::new()
                 .add_filter("JSON Theme", &["json"])
-                .set_title("选择花也主题文件")
+                .set_title("选择 Comet 主题文件")
                 .pick_file();
             let result = path.map(|file| read_theme_file(&file)).transpose();
             let _ = tx.send(result);

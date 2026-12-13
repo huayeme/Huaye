@@ -23,7 +23,7 @@ macro_rules! svg_icons {
 }
 
 svg_icons! {
-    Brand => "huaye.svg",
+    Brand => "comet.svg",
     Sliders => "mingcute/settings-horizontal.svg",
     Wave => "mingcute/audio-waveform.svg",
     Send => "mingcute/send-plane.svg",

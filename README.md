@@ -1,8 +1,12 @@
-# Huaye
+# Comet
 
-花也是一个 Windows 桌面串口工作台。工作台提供串口配置、收发记录和发送区，可搜索或筛选记录，也可保存并发送常用命令。
+Comet 是一个 Windows 桌面串口工作台。工作台提供串口配置、收发记录和发送区，可搜索或筛选记录，也可保存并发送常用命令。
 
-本地运行 `cargo run`。默认调试构建的可执行文件位于 `target/debug/huaye.exe`。
+本地运行 `cargo run`。默认调试构建的可执行文件位于 `target/debug/comet.exe`。
+
+## 从旧版升级
+
+把 `comet.exe` 放在旧版程序所在目录，即可沿用已有设置和常用命令。Comet 分别优先读取 `comet_config.json` 和 `comet_commands.json`。对应的新文件缺失时，读取同目录的 `huaye_config.json` 或 `huaye_commands.json`。之后保存时写入新文件，原文件会保留。
 
 ## 自动保存串口收发
 

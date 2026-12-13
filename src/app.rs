@@ -640,7 +640,7 @@ impl eframe::App for MyApp {
                         painter.text(
                             egui::pos2(text_start_x, center_y),
                             egui::Align2::LEFT_CENTER,
-                            "花也",
+                            "Comet",
                             egui::FontId::proportional(dynamic_title_font_size),
                             text_color,
                         );
