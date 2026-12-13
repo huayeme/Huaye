@@ -55,14 +55,15 @@ impl ThreePanelLayout {
 
         let max_a_width = (total_rect.width() - safe_spacing).max(0.0);
         let mut a_width = max_a_width * self.left_ratio;
-        let min_a = max_a_width * 0.2;
-        let min_bc = max_a_width * 0.3;
+        // 维持原有比例，在小窗下为串口字段和发送按钮留出可用空间。
+        let min_a = (max_a_width * 0.2).max(208.0_f32.min(max_a_width * 0.41));
+        let min_bc = (max_a_width * 0.3).max(300.0_f32.min(max_a_width * 0.56));
         let a_max_allowed = (max_a_width - min_bc).max(min_a);
         a_width = a_width.clamp(min_a, a_max_allowed);
 
         let max_c_height = (total_rect.height() - safe_spacing).max(0.0);
         let mut c_height = max_c_height * self.bottom_ratio;
-        let min_c = max_c_height * 0.2;
+        let min_c = (max_c_height * 0.2).max(100.0_f32.min(max_c_height * 0.40));
         let min_b = max_c_height * 0.3;
         let c_max_allowed = (max_c_height - min_b).max(min_c);
         c_height = c_height.clamp(min_c, c_max_allowed);
@@ -72,10 +73,7 @@ impl ThreePanelLayout {
         }
         let b_height = (total_rect.height() - c_height - safe_spacing).max(0.0);
 
-        let a = egui::Rect::from_min_size(
-            total_rect.min,
-            egui::vec2(a_width, total_rect.height()),
-        );
+        let a = egui::Rect::from_min_size(total_rect.min, egui::vec2(a_width, total_rect.height()));
         let bc = egui::Rect::from_min_size(
             egui::pos2(total_rect.min.x + a_width + safe_spacing, total_rect.min.y),
             egui::vec2(
@@ -90,9 +88,20 @@ impl ThreePanelLayout {
         );
 
         PanelRects {
-            a, b, c, total: total_rect,
-            bc, safe_spacing, max_a_width, min_a, a_max_allowed, a_width,
-            max_c_height, min_c, c_max_allowed, c_height,
+            a,
+            b,
+            c,
+            total: total_rect,
+            bc,
+            safe_spacing,
+            max_a_width,
+            min_a,
+            a_max_allowed,
+            a_width,
+            max_c_height,
+            min_c,
+            c_max_allowed,
+            c_height,
         }
     }
 
@@ -108,7 +117,7 @@ impl ThreePanelLayout {
         );
         let resp = ui.interact(
             splitter_rect,
-            ui.id().with("a_splitter"),
+            ui.scope_id().with("a_splitter"),
             egui::Sense::drag(),
         );
         if resp.hovered() || resp.dragged() {
@@ -162,7 +171,7 @@ impl ThreePanelLayout {
         );
         let resp = ui.interact(
             splitter_rect,
-            ui.id().with("c_splitter"),
+            ui.scope_id().with("c_splitter"),
             egui::Sense::drag(),
         );
         if resp.hovered() || resp.dragged() {
@@ -216,8 +225,14 @@ mod tests {
     #[test]
     fn test_three_panel_layout_new() {
         let layout = ThreePanelLayout::new(
-            0.25, 0.20,
-            SplitterLabels { a_min: "a", a_max: "b", c_min: "c", c_max: "d" },
+            0.25,
+            0.20,
+            SplitterLabels {
+                a_min: "a",
+                a_max: "b",
+                c_min: "c",
+                c_max: "d",
+            },
         );
         assert_eq!(layout.left_ratio, 0.25);
         assert_eq!(layout.bottom_ratio, 0.20);
@@ -227,8 +242,14 @@ mod tests {
     #[test]
     fn test_compute_rects_positive() {
         let layout = ThreePanelLayout::new(
-            0.25, 0.20,
-            SplitterLabels { a_min: "", a_max: "", c_min: "", c_max: "" },
+            0.25,
+            0.20,
+            SplitterLabels {
+                a_min: "",
+                a_max: "",
+                c_min: "",
+                c_max: "",
+            },
         );
         let total = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
         let rects = layout.compute(total, 10.0);
@@ -240,8 +261,14 @@ mod tests {
     #[test]
     fn test_compute_rects_ratios_clamped() {
         let layout = ThreePanelLayout::new(
-            0.05, 0.05,
-            SplitterLabels { a_min: "", a_max: "", c_min: "", c_max: "" },
+            0.05,
+            0.05,
+            SplitterLabels {
+                a_min: "",
+                a_max: "",
+                c_min: "",
+                c_max: "",
+            },
         );
         let total = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
         let rects = layout.compute(total, 10.0);

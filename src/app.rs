@@ -214,15 +214,21 @@ impl eframe::App for MyApp {
         egui::Rgba::TRANSPARENT.to_array()
     }
 
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // 延迟启动 sysinfo 后台线程（首次 update 时拿到 ctx 用于触发 repaint）
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // 延迟启动 sysinfo 后台线程（首次 logic 时拿到 ctx 用于触发 repaint）
         if self.sysinfo_handle.is_none() {
             let stop_flag = self.sysinfo_stop.clone();
             let tx_clone = self.event_tx.clone();
             let ctx_clone = ctx.clone();
             self.sysinfo_handle = Some(std::thread::spawn(move || {
                 let pid = Pid::from_u32(std::process::id());
-                let mut sys = System::new();
+                let mut sys = match System::new() {
+                    Ok(sys) => sys,
+                    Err(err) => {
+                        tracing::warn!("无法初始化进程监控: {err}");
+                        return;
+                    }
+                };
                 sys.refresh_cpu_all();
                 let num_cpus = sys.cpus().len().max(1) as f32;
                 loop {
@@ -253,6 +259,10 @@ impl eframe::App for MyApp {
 
         let current_time = ctx.input(|i| i.time);
 
+        for module in &mut self.modules {
+            module.poll(&self.event_tx);
+        }
+
         // 1. 处理通知消息过期
         self.toasts.retain(|t| {
             if let Some(expire) = t.expire_time {
@@ -281,11 +291,54 @@ impl eframe::App for MyApp {
         // Debounce 配置保存：停止操作 500ms 后才真正写盘
         self.flush_config_if_ready();
 
+        // 隐藏窗口时 eframe 只调用 logic，启动时在这里完成定位和显示。
+        if self.init_frames < 2 {
+            self.startup_frame_count = self.startup_frame_count.saturating_add(1);
+            // 获取显示器尺寸，若 5 帧后仍无法获取（例如某些 Linux 桌面环境异常），则降级使用默认大小强制显示
+            let monitor_size = ctx.input(|i| i.viewport().monitor_size);
+
+            if let Some(size) = monitor_size {
+                if self.init_frames == 0 {
+                    let visual_target = size / 2.0;
+                    let os_target =
+                        visual_target + egui::vec2(SHADOW_MARGIN * 2.0, SHADOW_MARGIN * 2.0);
+                    let center_pos = (size - os_target) / 2.0;
+
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(os_target));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
+                        center_pos.to_pos2(),
+                    ));
+
+                    self.init_frames = 1;
+                    ctx.request_repaint();
+                } else if self.init_frames == 1 {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    self.init_frames = 2;
+                    ctx.request_repaint();
+                }
+            } else if self.startup_frame_count > 5 {
+                // 防御性降级：放弃等待，直接显示
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                self.init_frames = 2;
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint(); // 继续重试
+            }
+        }
+    }
+
+    fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if self.init_frames < 2 {
+            return;
+        }
+
+        let ctx = &root.ctx().clone();
+        let current_time = ctx.input(|i| i.time);
         let theme = &self.state.theme;
         let is_peeking = (self.state.drag_transparent_enabled && self.is_dragging_window)
             || ctx.input(|i| i.modifiers.alt);
         let peek_factor =
-            ctx.animate_bool_with_time(egui::Id::new("peek_anim"), is_peeking, ANIM_DURATION);
+            ctx.animate_bool_with_time(egui::Id::unique("peek_anim"), is_peeking, ANIM_DURATION);
 
         let current_render_opacity = lerp(theme.bg_opacity, 0.0, peek_factor);
         let ui_alpha_factor = 1.0 - peek_factor;
@@ -298,7 +351,7 @@ impl eframe::App for MyApp {
             };
             visuals.panel_fill = egui::Color32::TRANSPARENT;
 
-            let theme_rounding = egui::CornerRadius::same(theme.ui_rounding);
+            let theme_rounding = egui::CornerRadius::same(theme.ui_rounding.min(8));
             visuals.widgets.noninteractive.corner_radius = theme_rounding;
             visuals.widgets.inactive.corner_radius = theme_rounding;
             visuals.widgets.hovered.corner_radius = theme_rounding;
@@ -308,14 +361,31 @@ impl eframe::App for MyApp {
             let widget_bg = theme.widget_bg_color;
             visuals.extreme_bg_color = widget_bg;
             visuals.widgets.inactive.bg_fill = widget_bg;
-            // Removed the global bg_fill overrides for hovered/active as it breaks general button styles
-
-            ctx.set_visuals(visuals);
-
-            // Global scrollbar fix for egui 0.33, ensuring handles don't fall back to foreground text color
-            let mut style = (*ctx.style()).clone();
-            style.spacing.scroll.foreground_color = false;
-            ctx.set_style(style);
+            visuals.widgets.inactive.weak_bg_fill = widget_bg;
+            visuals.widgets.inactive.bg_stroke = crate::components::controls::line(theme);
+            visuals.widgets.noninteractive.bg_stroke = crate::components::controls::line(theme);
+            visuals.selection.bg_fill = theme.logo_color;
+            visuals.slider_trailing_fill = true;
+            visuals.selection.stroke.color = egui::Color32::WHITE;
+            visuals.hyperlink_color = theme.logo_color;
+            visuals.override_text_color = Some(theme.text_color);
+            ctx.global_style_mut(|style| {
+                style.visuals = visuals;
+                style.spacing.scroll.foreground_color = false;
+                style.spacing.interact_size.y = 26.;
+                style.spacing.item_spacing = egui::vec2(8., 6.);
+                style.spacing.button_padding = egui::vec2(9., 5.);
+                for (name, size) in [
+                    (egui::TextStyle::Body, theme.body_font_size),
+                    (egui::TextStyle::Button, theme.body_font_size),
+                    (egui::TextStyle::Monospace, theme.body_font_size),
+                ] {
+                    if let Some(font) = style.text_styles.get_mut(&name) {
+                        font.size = size as f32;
+                    }
+                }
+            });
+            root.set_style(ctx.global_style());
 
             self.last_theme = theme.clone();
         }
@@ -379,43 +449,6 @@ impl eframe::App for MyApp {
             current_border_color.b(),
             current_border_alpha,
         );
-
-        if self.init_frames < 2 {
-            self.startup_frame_count = self.startup_frame_count.saturating_add(1);
-            // 获取显示器尺寸，若 5 帧后仍无法获取（例如某些 Linux 桌面环境异常），则降级使用默认大小强制显示
-            let monitor_size = ctx.input(|i| i.viewport().monitor_size);
-
-            if let Some(size) = monitor_size {
-                if self.init_frames == 0 {
-                    let visual_target = size / 2.0;
-                    let os_target =
-                        visual_target + egui::vec2(SHADOW_MARGIN * 2.0, SHADOW_MARGIN * 2.0);
-                    let center_pos = (size - os_target) / 2.0;
-
-                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(os_target));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
-                        center_pos.to_pos2(),
-                    ));
-
-                    self.init_frames = 1;
-                    ctx.request_repaint();
-                } else if self.init_frames == 1 {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    self.init_frames = 2;
-                    ctx.request_repaint();
-                }
-            } else if self.startup_frame_count > 5 {
-                // 防御性降级：放弃等待，直接显示
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                self.init_frames = 2;
-                ctx.request_repaint();
-            } else {
-                ctx.request_repaint(); // 继续重试
-            }
-
-            // 在前两帧等待 OS 响应尺寸和位置变化，不进行 UI 渲染，避免窗口内容闪烁
-            return;
-        }
 
         let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         // 我们完全摒弃了原生窗口配置，所有的渲染都在自定义无边框模式下进行
@@ -490,9 +523,8 @@ impl eframe::App for MyApp {
             lerp(normal_border_w, peek_border_w, peek_factor)
         };
 
-        egui::CentralPanel::default()
-            .frame(egui::Frame::NONE)
-            .show(ctx, |ui| {
+        egui::CentralPanel::no_frame()
+            .show(root, |ui| {
                 let painter = ui.painter();
 
                 if !is_fullscreen_mode
@@ -527,7 +559,7 @@ impl eframe::App for MyApp {
                 #[allow(unused_assignments)]
                 let mut title_interact = ui.interact(
                     egui::Rect::NOTHING,
-                    ui.id().with("dummy_title_drag"),
+                    ui.scope_id().with("dummy_title_drag"),
                     egui::Sense::click_and_drag(),
                 );
 
@@ -566,7 +598,7 @@ impl eframe::App for MyApp {
 
                     title_interact = ui.interact(
                         title_bar_rect,
-                        ui.id().with("title_drag"),
+                        ui.scope_id().with("title_drag"),
                         egui::Sense::click_and_drag(),
                     );
 
@@ -602,7 +634,8 @@ impl eframe::App for MyApp {
                         let close_x = title_bar_rect.max.x - (title_h_f32 / 2.0);
                         let max_x = close_x - (base_btn_radius * 2.0 + btn_spacing);
                         let min_x = max_x - (base_btn_radius * 2.0 + btn_spacing);
-                        let settings_x = min_x - (base_btn_radius * 2.0 + btn_spacing);
+                        let settings_x = min_x - (base_btn_radius * 2.0 + btn_spacing) - 16.;
+                        painter.vline((min_x+settings_x)*0.5,center_y-9.0..=center_y+9.,egui::Stroke::new(1.,text_color.gamma_multiply(0.14)));
                         let ai_x = settings_x - (base_btn_radius * 2.0 + btn_spacing);
 
                         let buttons = [
@@ -636,56 +669,37 @@ impl eframe::App for MyApp {
                         for (btn_x, bg_col, icon_col, btn_type) in buttons.iter() {
                             let btn_center = egui::pos2(*btn_x, center_y);
 
-                            let mut is_truly_hovered = false;
-                            if let Some(mouse_pos) = ctx.pointer_latest_pos() {
-                                if mouse_pos.distance(btn_center) <= base_btn_radius {
-                                    is_truly_hovered = true;
-                                }
-                            }
-
+                            let hit_size = (base_btn_radius * 2.0 + btn_spacing - 2.0).min(30.);
+                            let btn_rect=egui::Rect::from_center_size(btn_center,egui::Vec2::splat(hit_size));
+                            let response = ui.interact(btn_rect,ui.scope_id().with(btn_type),egui::Sense::click())
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(match btn_type {
+                                    WindowButton::Settings=>"设置",WindowButton::AI=>"AI 助手（开发中）",WindowButton::Close=>"关闭",
+                                    WindowButton::Minimize=>"最小化",WindowButton::Maximize=>if is_maximized {"还原"}else{"最大化"},
+                                });
+                            let is_truly_hovered = response.hovered();
+                            is_hovering_buttons |= is_truly_hovered;
                             let hover_scale = ctx.animate_bool_with_time(
-                                ui.id().with("btn_anim").with(btn_type),
+                                ui.scope_id().with(("btn_anim", btn_type)),
                                 is_truly_hovered,
                                 0.2,
                             );
                             let current_btn_radius =
                                 base_btn_radius * (1.0 + BTN_HOVER_SCALE * hover_scale);
 
-                            let btn_rect = egui::Rect::from_center_size(
-                                btn_center,
-                                egui::vec2(current_btn_radius * 2.0, current_btn_radius * 2.0),
-                            );
-                            let response =
-                                ui.interact(btn_rect, ui.id().with(btn_type), egui::Sense::click());
-
-                            if is_truly_hovered {
-                                is_hovering_buttons = true;
+                            if matches!(btn_type,WindowButton::Settings|WindowButton::AI) {
+                                let active = *btn_type==WindowButton::Settings && self.modules[self.current_index].id()=="settings";
+                                if active || is_truly_hovered {
+                                    painter.rect_filled(btn_rect,7,fade_color(theme.widget_bg_color));
+                                }
+                                let color = if active || is_truly_hovered { fade_color(theme.logo_color) }else{ text_color.gamma_multiply(0.76) };
+                                draw_window_control_icon(painter,btn_center,hit_size*0.51,*btn_type,color,is_maximized);
+                            } else {
+                                painter.circle_filled(btn_center, current_btn_radius, fade_color(*bg_col));
+                                painter.circle_stroke(btn_center,current_btn_radius,egui::Stroke::new(BTN_STROKE_WIDTH,fade_color(egui::Color32::from_black_alpha(BTN_STROKE_ALPHA))));
+                                draw_window_control_icon(painter,btn_center,current_btn_radius,*btn_type,fade_color(*icon_col).gamma_multiply(0.78+0.22*hover_scale),is_maximized);
                             }
-
-                            let faded_bg = fade_color(*bg_col);
-                            let faded_icon = fade_color(*icon_col);
-                            let faded_stroke =
-                                fade_color(egui::Color32::from_black_alpha(BTN_STROKE_ALPHA));
-
-                            painter.circle_filled(btn_center, current_btn_radius, faded_bg);
-                            painter.circle_stroke(
-                                btn_center,
-                                current_btn_radius,
-                                egui::Stroke::new(BTN_STROKE_WIDTH, faded_stroke),
-                            );
-
-                            if is_truly_hovered {
-                                draw_window_control_icon(
-                                    painter,
-                                    btn_center,
-                                    current_btn_radius,
-                                    *btn_type,
-                                    faded_icon,
-                                    is_maximized,
-                                );
-                            }
-
-                            if response.clicked() && is_truly_hovered {
+                            if response.clicked() {
                                 match btn_type {
                                     WindowButton::Close => {
                                         tracing::info!(target: "window", action = "close_requested");
@@ -889,7 +903,7 @@ impl eframe::App for MyApp {
                     for (i, (zone, dir, cursor)) in resize_zones.into_iter().enumerate() {
                         let response = ui.interact(
                             zone,
-                            ui.id().with("resize_edge").with(i),
+                            ui.scope_id().with(("resize_edge", i)),
                             egui::Sense::drag(),
                         );
                         if response.hovered() || response.dragged() {
@@ -914,9 +928,8 @@ impl eframe::App for MyApp {
                     absolute_window_rect.max,
                 );
 
-                // 状态栏和标题栏高度一致，取消原本的 30% 限高，确保视觉统一
                 let status_margin = theme.ui_spacing;
-                let status_bar_height = title_h_f32;
+                let status_bar_height = 42.;
                 let safe_status_area_height = status_bar_height + status_margin;
                 let actual_status_bar_height = status_bar_height;
 
@@ -975,114 +988,20 @@ impl eframe::App for MyApp {
                     ui.scope_builder(
                         egui::UiBuilder::new().max_rect(status_bar_rect),
                         |status_ui| {
-                            // 绘制长圆形组件背景
-                            let status_bg_color = title_bg_color; // 状态栏使用处理过透明度的标题栏背景色
-                            status_ui.painter().rect_filled(
-                                status_bar_rect,
-                                egui::CornerRadius::same(theme.ui_rounding),
-                                status_bg_color,
-                            );
-
-                            status_ui.scope_builder(
-                                egui::UiBuilder::new().max_rect(status_bar_rect.shrink(8.0)),
-                                |ui| {
-                                    ui.horizontal_centered(|ui| {
-                                        // 左侧：显示就绪提示
-                                        let hint = if let Some(module) =
-                                            self.modules.get(self.current_index)
-                                        {
-                                            module.status_bar_hint()
-                                        } else {
-                                            "就绪"
-                                        };
-                                        ui.label(
-                                            egui::RichText::new(hint).color(text_color).size(14.0),
-                                        );
-
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                // 右侧：资源监控
-                                                let mem_mb =
-                                                    self.mem_usage as f32 / 1024.0 / 1024.0;
-                                                ui.label(
-                                                    egui::RichText::new(format!(
-                                                        "💾 Mem: {:.1} MB",
-                                                        mem_mb
-                                                    ))
-                                                    .color(text_color)
-                                                    .size(13.0),
-                                                );
-                                                ui.add_space(8.0);
-
-                                                // 如果 CPU 使用率较高，变成警告色
-                                                let cpu_color = if self.cpu_usage > 80.0 {
-                                                    fade_color(egui::Color32::from_rgb(255, 100, 100))
-                                                } else {
-                                                    text_color
-                                                };
-                                                ui.label(
-                                                    egui::RichText::new(format!(
-                                                        "⚡ CPU: {:.1}%",
-                                                        self.cpu_usage
-                                                    ))
-                                                    .color(cpu_color)
-                                                    .size(13.0),
-                                                );
-                                                ui.add_space(12.0);
-
-                                                // 分隔符
-                                                ui.label(egui::RichText::new("|").color(text_color).size(13.0));
-                                                ui.add_space(12.0);
-
-                                                // 导航按钮
-                                                let nav_btn = |ui: &mut egui::Ui, label: &str, is_active: bool, base: egui::Color32| -> bool {
-                                                    let color = if is_active { text_color } else { fade_color(egui::Color32::GRAY) };
-                                                    let fill = if is_active { fade_color(base) } else { egui::Color32::TRANSPARENT };
-                                                    let hover_fill = fade_color(egui::Color32::from_rgba_unmultiplied(
-                                                        base.r().saturating_add(30),
-                                                        base.g().saturating_add(30),
-                                                        base.b().saturating_add(30),
-                                                        255,
-                                                    ));
-                                                    let mut text = egui::RichText::new(label).color(color).size(13.0);
-                                                    if is_active { text = text.strong(); }
-                                                    let mut clicked = false;
-                                                    ui.scope(|ui| {
-                                                        let v = &mut ui.style_mut().visuals;
-                                                        v.widgets.inactive.weak_bg_fill = fill;
-                                                        v.widgets.inactive.bg_fill = fill;
-                                                        v.widgets.hovered.weak_bg_fill = hover_fill;
-                                                        v.widgets.hovered.bg_fill = hover_fill;
-                                                        v.widgets.inactive.bg_stroke = egui::Stroke::NONE;
-                                                        v.widgets.hovered.bg_stroke = egui::Stroke::NONE;
-                                                        v.widgets.active.bg_stroke = egui::Stroke::NONE;
-                                                        let btn = egui::Button::new(text)
-                                                            .corner_radius(theme.ui_rounding)
-                                                            .min_size(egui::vec2(0.0, 24.0));
-                                                        if ui.add(btn).clicked() {
-                                                            clicked = true;
-                                                        }
-                                                    });
-                                                    clicked
-                                                };
-
-                                                if nav_btn(ui, "🏠 主页", self.current_index == 0, theme.btn_max_bg) {
-                                                    self.current_index = 0;
-                                                }
-                                                ui.add_space(4.0);
-
-                                                let is_term = self.modules.get(self.current_index).map(|m| m.id()) == Some("terminal");
-                                                if nav_btn(ui, "🔌 串口助手", is_term, theme.btn_ai_bg) {
-                                                    if let Some(index) = self.modules.iter().position(|m| m.id() == "terminal") {
-                                                        self.current_index = index;
-                                                    }
-                                                }
-                                            },
-                                        );
-                                    });
-                                },
-                            );
+                            status_ui.set_opacity(ui_alpha_factor);
+                            let module = &self.modules[self.current_index];
+                            let selected = match module.id() {
+                                "dashboard" => Some(0),
+                                "terminal" => Some(1),
+                                _ => None,
+                            };
+                            if let Some(tab)=crate::components::controls::status(status_ui,theme,status_bar_rect,module.status_bar_hint(),selected,self.cpu_usage,self.mem_usage) {
+                                let id = ["dashboard","terminal"][tab];
+                                if let Some(index)=self.modules.iter().position(|m|m.id()==id) {
+                                    self.current_index=index;
+                                    ctx.request_repaint();
+                                }
+                            }
                         },
                     );
                 }
@@ -1125,7 +1044,7 @@ impl eframe::App for MyApp {
 
                     let toast_max_width = screen_rect.width() * 0.8;
 
-                    egui::Area::new(egui::Id::new("global_toasts"))
+                    egui::Area::new(egui::Id::unique("global_toasts"))
                         .order(egui::Order::Tooltip)
                         .anchor(egui::Align2::CENTER_TOP, [0.0, title_h_f32 + 20.0])
                         .show(ctx, |ui| {

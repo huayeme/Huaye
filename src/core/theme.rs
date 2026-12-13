@@ -15,13 +15,13 @@ pub const LOGO_OUTER_RATIO: f32 = 0.25;
 pub const LOGO_INNER_RATIO: f32 = 0.6;
 pub const LOGO_STROKE_RATIO: f32 = 0.06;
 pub const TITLE_SPACING_RATIO: f32 = 0.25;
-pub const TITLE_FONT_RATIO: f32 = 1.6;
-pub const BTN_RADIUS_RATIO: f32 = 0.18;
-pub const BTN_SPACING_RATIO: f32 = 0.24;
-pub const BTN_ICON_RATIO: f32 = 0.22;
+pub const TITLE_FONT_RATIO: f32 = 1.42;
+pub const BTN_RADIUS_RATIO: f32 = 0.15;
+pub const BTN_SPACING_RATIO: f32 = 0.38;
+pub const BTN_ICON_RATIO: f32 = 0.17;
 pub const BTN_STROKE_WIDTH: f32 = 0.5;
 pub const BTN_STROKE_ALPHA: u8 = 40;
-pub const BTN_HOVER_SCALE: f32 = 0.2;
+pub const BTN_HOVER_SCALE: f32 = 0.08;
 
 pub const ANIM_DURATION: f32 = 0.1;
 pub const PEEK_SHADOW_MULTIPLIER: f32 = 0.8;
@@ -122,27 +122,27 @@ impl Default for ThemeConfig {
         Self {
             name: "极简纯白".to_string(),
             is_dark: false,
-            bg_color: egui::Color32::from_rgb(255, 255, 255),
-            title_bg_color: egui::Color32::from_rgb(230, 230, 235),
-            text_color: egui::Color32::from_rgb(40, 40, 40),
-            border_color: egui::Color32::from_rgba_premultiplied(0, 0, 0, 64),
-            shadow_color: egui::Color32::from_rgba_premultiplied(0, 0, 0, 48),
-            scrollbar_color: egui::Color32::from_rgb(192, 192, 200),
-            logo_color: egui::Color32::from_rgb(195, 39, 43),
-            widget_bg_color: egui::Color32::from_rgb(208, 208, 216),
+            bg_color: egui::Color32::from_rgb(243, 245, 249),
+            title_bg_color: egui::Color32::from_rgb(255, 255, 255),
+            text_color: egui::Color32::from_rgb(29, 35, 47),
+            border_color: egui::Color32::from_rgba_premultiplied(0, 0, 0, 25),
+            shadow_color: egui::Color32::from_rgba_premultiplied(0, 0, 0, 38),
+            scrollbar_color: egui::Color32::from_rgb(170, 179, 194),
+            logo_color: egui::Color32::from_rgb(0, 112, 232),
+            widget_bg_color: egui::Color32::from_rgb(241, 244, 249),
 
-            bg_opacity: 0.96,
-            corner_proportion: 1.0,
+            bg_opacity: 1.0,
+            corner_proportion: 0.60,
             shadow_intensity: 1.0,
             title_bar_height: 50,
             shadow_blur: 12,
-            shadow_spread: 2,
+            shadow_spread: 1,
             border_thickness: 1,
 
-            ui_rounding: 20,
-            ui_spacing: 16.0,
-            heading_font_size: 24,
-            body_font_size: 16,
+            ui_rounding: 12,
+            ui_spacing: 12.0,
+            heading_font_size: 17,
+            body_font_size: 14,
 
             btn_close_bg: egui::Color32::from_rgb(255, 95, 86),
             btn_close_icon: egui::Color32::from_rgb(77, 0, 0),
@@ -168,7 +168,7 @@ mod tests {
         assert_eq!(default_theme.name, "极简纯白");
         assert_eq!(default_theme.is_dark, false);
         assert_eq!(default_theme.title_bar_height, 50);
-        assert_eq!(default_theme.ui_rounding, 20);
+        assert_eq!(default_theme.ui_rounding, 12);
     }
 
     #[test]
@@ -193,8 +193,8 @@ mod tests {
 
         // 验证序列化后必定包含我们使用 hex 转换的某些颜色属性
         assert!(
-            json_str.contains("\"bg_color\":\"#FFFFFF\"")
-                || json_str.contains("\"bg_color\":\"#FFFFFFFF\"")
+            json_str.contains("\"bg_color\":\"#F3F5F9\"")
+                || json_str.contains("\"bg_color\":\"#F3F5F9FF\"")
         );
         assert!(json_str.contains("\"name\":\"极简纯白\""));
     }

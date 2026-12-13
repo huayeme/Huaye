@@ -60,9 +60,15 @@ fn main() -> Result<(), eframe::Error> {
     };
 
     eframe::run_native(
-        "花也 - Foundation (Modular)",
+        "花也 · 串口工作台",
         options,
         Box::new(|cc| {
+            // egui-winit 默认给无边框窗口加矩形阴影，和自绘的圆角阴影冲突。
+            #[cfg(windows)]
+            if let Some(window) = cc.winit_window() {
+                use winit::platform::windows::WindowExtWindows;
+                window.set_undecorated_shadow(false);
+            }
             setup_custom_fonts(&cc.egui_ctx);
             Ok(Box::new(app::MyApp::new(event_rx)))
         }),

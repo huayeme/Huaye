@@ -21,5 +21,6 @@ pub trait AppModule {
     fn status_bar_hint(&self) -> &str {
         "就绪"
     }
+    fn poll(&mut self, _tx: &flume::Sender<AppEvent>) {}
     fn on_exit(&mut self) {}
 }

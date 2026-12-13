@@ -1,8 +1,9 @@
-use crate::components::three_panel::{SplitterLabels, ThreePanelLayout};
+use crate::components::controls::{self, Icon};
+use crate::components::three_panel::ThreePanelLayout;
 use crate::core::data_pipeline::RingBuffer;
 use crate::core::events::AppEvent;
-use crate::core::module::AppModule;
 use crate::core::state::GlobalState;
+use crate::core::theme::ThemeConfig;
 use eframe::egui;
 use flume::{Receiver, Sender};
 use serialport::SerialPort;
@@ -13,12 +14,6 @@ use std::time::Duration;
 enum DisplayMode {
     Ascii,
     Hex,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SendMode {
-    Single,
-    Multi,
 }
 
 enum BackgroundCommand {
@@ -37,11 +32,13 @@ enum BackgroundEvent {
     Opened(String),
     Closed,
     DataReceived(Vec<u8>),
+    Sent(Vec<u8>),
     Error(String),
 }
 
 pub struct Terminal {
-    layout: ThreePanelLayout,
+    rx_bytes: u64,
+    tx_bytes: u64,
 
     // A区 - 配置状态
     available_ports: Vec<String>,
@@ -65,7 +62,7 @@ pub struct Terminal {
 
     // C区 - 发送区状态
     tx_text: String,
-    send_mode: SendMode,
+    paused: bool,
 
     // 后台控制 (每次 toggle_port 重建通道，避免 MPMC 竞态)
     is_open: bool,
@@ -83,17 +80,8 @@ impl Default for Terminal {
         let (_, bg_rx) = flume::bounded(100);
 
         Self {
-            layout: ThreePanelLayout::new(
-                0.25,
-                0.20,
-                SplitterLabels {
-                    a_min: "配置区(区域A) 已收缩至最小宽度极限",
-                    a_max: "数据展示区(区域B/C) 已收缩至最小宽度极限",
-                    c_min: "发送区(区域C) 已收缩至最小高度极限",
-                    c_max: "接收数据区(区域B) 已收缩至最小高度极限",
-                },
-            ),
-
+            rx_bytes: 0,
+            tx_bytes: 0,
             available_ports: Vec::new(),
             selected_port: String::new(),
             baud_rate_str: "115200".to_string(),
@@ -112,7 +100,7 @@ impl Default for Terminal {
             is_auto_scroll: true,
 
             tx_text: String::new(),
-            send_mode: SendMode::Single,
+            paused: false,
 
             is_open: false,
             is_connecting: false,
@@ -145,15 +133,28 @@ impl Terminal {
 
     fn toggle_port(&mut self, app_tx: &Sender<AppEvent>, ctx: egui::Context) {
         if self.is_open {
+            if self.bg_tx.try_send(BackgroundCommand::Close).is_err()
+                && !self.bg_tx.is_disconnected()
+            {
+                Self::error(app_tx, "串口忙，请稍后重试");
+                return;
+            }
             self.is_open = false;
-            let _ = self.bg_tx.try_send(BackgroundCommand::Close);
             let _ = app_tx.try_send(AppEvent::ToastRequest {
                 text: "串口已关闭".to_string(),
                 is_error: false,
             });
         } else if !self.is_connecting {
+            if self.selected_port.is_empty() {
+                Self::error(app_tx, "请先连接设备并刷新串口列表");
+                return;
+            }
+            let Ok(baud_rate) = self.baud_rate_str.trim().parse::<std::num::NonZeroU32>() else {
+                Self::error(app_tx, "波特率必须为正整数");
+                return;
+            };
+            let baud_rate = baud_rate.get();
             self.is_connecting = true;
-            let baud_rate = self.baud_rate_str.parse::<u32>().unwrap_or(115200);
 
             // 重建通道，确保新旧线程完全隔离，避免 MPMC 竞态
             let (new_bg_tx, bg_cmd_rx) = flume::bounded(100);
@@ -183,14 +184,25 @@ impl Terminal {
                                 }
                                 BackgroundCommand::Send(data) => {
                                     if let Err(e) = p.write_all(&data) {
-                                        let _ = bg_event_tx.try_send(BackgroundEvent::Error(
-                                            format!("写入错误: {}", e),
-                                        ));
+                                        let _ = bg_event_tx.send(BackgroundEvent::Error(format!(
+                                            "写入错误: {}",
+                                            e
+                                        )));
                                         let _ = bg_event_tx.try_send(BackgroundEvent::Closed);
                                         ctx_clone.request_repaint();
                                         return;
                                     } else {
-                                        let _ = p.flush();
+                                        if let Err(err) = p.flush() {
+                                            let _ = bg_event_tx.send(BackgroundEvent::Error(
+                                                format!("写入错误: {err}"),
+                                            ));
+                                            ctx_clone.request_repaint();
+                                            return;
+                                        }
+                                        if bg_event_tx.send(BackgroundEvent::Sent(data)).is_err() {
+                                            return;
+                                        }
+                                        ctx_clone.request_repaint();
                                     }
                                 }
                                 BackgroundCommand::Open { .. } => {
@@ -199,19 +211,27 @@ impl Terminal {
                             }
                         }
 
+                        if bg_cmd_rx.is_disconnected() {
+                            return;
+                        }
+
                         // 阻塞式读取串口数据 (依赖 timeout 设置)
                         let mut buf = [0u8; 1024];
                         match p.read(&mut buf) {
                             Ok(t) if t > 0 => {
-                                let _ = bg_event_tx
-                                    .try_send(BackgroundEvent::DataReceived(buf[..t].to_vec()));
+                                if bg_event_tx
+                                    .send(BackgroundEvent::DataReceived(buf[..t].to_vec()))
+                                    .is_err()
+                                {
+                                    return;
+                                }
                                 ctx_clone.request_repaint(); // 收到数据后立即唤醒UI重绘
                             }
                             Ok(_) => {} // EOF
                             Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut => {}
                             Err(e) => {
                                 let _ = bg_event_tx
-                                    .try_send(BackgroundEvent::Error(format!("读取错误: {}", e)));
+                                    .send(BackgroundEvent::Error(format!("读取错误: {}", e)));
                                 let _ = bg_event_tx.try_send(BackgroundEvent::Closed);
                                 ctx_clone.request_repaint();
                                 return; // 致命错误，退出线程
@@ -240,9 +260,10 @@ impl Terminal {
                                         ctx_clone.request_repaint();
                                     }
                                     Err(e) => {
-                                        let _ = bg_event_tx.try_send(BackgroundEvent::Error(
-                                            format!("无法打开串口 {}: {}", port, e),
-                                        ));
+                                        let _ = bg_event_tx.send(BackgroundEvent::Error(format!(
+                                            "无法打开串口 {}: {}",
+                                            port, e
+                                        )));
                                         ctx_clone.request_repaint();
                                         return; // 打开失败，直接退出线程等待下一次重试
                                     }
@@ -266,8 +287,8 @@ impl Terminal {
         }
     }
 
-    fn handle_background_events(&mut self, app_tx: &Sender<AppEvent>) {
-        while let Ok(event) = self.bg_rx.try_recv() {
+    pub(super) fn handle_background_events(&mut self, app_tx: &Sender<AppEvent>) {
+        for event in self.bg_rx.try_iter().take(100) {
             match event {
                 BackgroundEvent::Opened(port) => {
                     self.is_open = true;
@@ -281,7 +302,13 @@ impl Terminal {
                     self.is_open = false;
                     self.is_connecting = false;
                 }
+                BackgroundEvent::Sent(data) => {
+                    self.tx_bytes += data.len() as u64;
+                    self.rx_buffer.push((chrono::Local::now(), data, true));
+                    self.rx_dirty = true;
+                }
                 BackgroundEvent::DataReceived(data) => {
+                    self.rx_bytes += data.len() as u64;
                     self.rx_buffer.push((chrono::Local::now(), data, false));
                     self.rx_dirty = true;
                 }
@@ -301,6 +328,10 @@ impl Terminal {
                     self.is_connecting = false;
                 }
             }
+        }
+        if self.bg_rx.is_disconnected() && self.bg_rx.is_empty() {
+            self.is_open = false;
+            self.is_connecting = false;
         }
     }
 
@@ -425,609 +456,600 @@ impl Terminal {
             data_to_send.push(b'\n');
         }
 
-        self.rx_buffer
-            .push((chrono::Local::now(), data_to_send.clone(), true));
-        self.rx_dirty = true;
-        let _ = self.bg_tx.try_send(BackgroundCommand::Send(data_to_send));
-        self.tx_text.clear();
-    }
-}
-
-impl AppModule for Terminal {
-    fn id(&self) -> &str {
-        "terminal"
-    }
-
-    fn name(&self) -> &str {
-        "串口终端"
+        if data_to_send.is_empty() {
+            return;
+        }
+        if self
+            .bg_tx
+            .try_send(BackgroundCommand::Send(data_to_send))
+            .is_ok()
+        {
+            self.tx_text.clear();
+        } else {
+            Self::error(app_tx, "发送失败，请检查串口连接后重试");
+        }
     }
 
-    fn icon(&self) -> &str {
-        "🔌"
+    fn error(tx: &Sender<AppEvent>, msg: &str) {
+        let _ = tx.try_send(AppEvent::ToastRequest {
+            text: msg.into(),
+            is_error: true,
+        });
     }
 
-    fn status_bar_hint(&self) -> &str {
+    pub(super) fn status_bar_hint(&self) -> &'static str {
         if self.is_connecting {
             "正在连接..."
         } else if self.is_open {
             "正在通信"
         } else {
-            "串口关闭"
+            "串口未连接"
         }
     }
 
-    fn on_exit(&mut self) {
-        if self.is_open {
-            let _ = self.bg_tx.try_send(BackgroundCommand::Close);
+    pub(super) fn on_exit(&self) {
+        let _ = self.bg_tx.try_send(BackgroundCommand::Close);
+    }
+
+    fn config(
+        &mut self,
+        ui: &mut egui::Ui,
+        t: &ThemeConfig,
+        tx: &Sender<AppEvent>,
+        detailed: bool,
+    ) {
+        use serialport::{DataBits::*, Parity, StopBits};
+        let small = ui.available_width() < 164.;
+        let muted = controls::muted(t);
+        let label = |ui: &mut egui::Ui, text: &str| {
+            ui.label(
+                egui::RichText::new(text)
+                    .size(t.body_font_size as f32)
+                    .color(muted),
+            );
+        };
+        let width = ui.available_width();
+        let edit_w = if small { width } else { width - 61. };
+        ui.spacing_mut().interact_size.y = 30.;
+        ui.spacing_mut().item_spacing.y = if ui.available_height() < 480. {
+            6.
+        } else {
+            10.
+        };
+        ui.spacing_mut().combo_width = 40.;
+        ui.spacing_mut().text_edit_width = edit_w;
+        ui.add_enabled_ui(!self.is_open && !self.is_connecting, |ui| {
+            let row = |ui: &mut egui::Ui, title: &str, edit: &mut dyn FnMut(&mut egui::Ui)| {
+                if small {
+                    label(ui, title);
+                    edit(ui);
+                } else {
+                    ui.horizontal(|ui| {
+                        let (rect, _) =
+                            ui.allocate_exact_size(egui::vec2(53., 30.), egui::Sense::hover());
+                        ui.painter().text(
+                            rect.left_center(),
+                            egui::Align2::LEFT_CENTER,
+                            title,
+                            egui::FontId::proportional(t.body_font_size as f32),
+                            muted,
+                        );
+                        edit(ui);
+                    });
+                }
+            };
+            macro_rules! select {
+                ($label:expr,$field:ident,$options:expr) => {{
+                    let options = $options;
+                    let selected = options
+                        .iter()
+                        .find(|(k, _)| *k == self.$field)
+                        .map_or("", |(_, v)| *v);
+                    row(ui, $label, &mut |ui| {
+                        egui::ComboBox::from_id_salt(stringify!($field))
+                            .icon(controls::chevron)
+                            .width(edit_w)
+                            .selected_text(selected)
+                            .show_ui(ui, |ui| {
+                                for (k, v) in options {
+                                    ui.selectable_value(&mut self.$field, k, v);
+                                }
+                            });
+                    });
+                }};
+            }
+            row(ui, "串口", &mut |ui| {
+                ui.horizontal(|ui| {
+                    let port = if self.selected_port.is_empty() {
+                        "无设备"
+                    } else {
+                        self.selected_port.as_str()
+                    };
+                    egui::ComboBox::from_id_salt("port")
+                        .icon(controls::chevron)
+                        .width((edit_w - 35.).max(52.))
+                        .selected_text(port)
+                        .show_ui(ui, |ui| {
+                            if self.available_ports.is_empty() {
+                                ui.label("未检测到串口");
+                            }
+                            for port in &self.available_ports {
+                                ui.selectable_value(&mut self.selected_port, port.clone(), port);
+                            }
+                        });
+                    if controls::tool(ui, t, Icon::Refresh, "刷新串口").clicked() {
+                        self.refresh_ports();
+                        let _ = tx.try_send(AppEvent::ToastRequest {
+                            text: format!("检测到 {} 个串口", self.available_ports.len()),
+                            is_error: false,
+                        });
+                    }
+                });
+            });
+            row(ui, "波特率", &mut |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.baud_rate_str)
+                        .desired_width(edit_w)
+                        .margin(egui::Margin::symmetric(8, 6)),
+                );
+            });
+            select!(
+                "数据位",
+                data_bits,
+                [(Eight, "8"), (Seven, "7"), (Six, "6"), (Five, "5")]
+            );
+            select!(
+                "校验位",
+                parity,
+                [
+                    (Parity::None, "无"),
+                    (Parity::Even, "偶校验"),
+                    (Parity::Odd, "奇校验")
+                ]
+            );
+            select!(
+                "停止位",
+                stop_bits,
+                [(StopBits::One, "1"), (StopBits::Two, "2")]
+            );
+        });
+        ui.add_space(5.);
+        let btn = if self.is_connecting {
+            "连接中…"
+        } else if self.is_open {
+            "关闭串口"
+        } else {
+            "打开串口"
+        };
+        let connect = egui::Button::new(
+            egui::RichText::new(btn)
+                .size(15.)
+                .color(egui::Color32::WHITE)
+                .strong(),
+        )
+        .fill(if self.is_open {
+            t.btn_close_bg
+        } else {
+            t.logo_color
+        })
+        .corner_radius(9);
+        if ui
+            .add_sized([width, 36.], connect)
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+            && !self.is_connecting
+        {
+            self.toggle_port(tx, ui.ctx().clone());
+        }
+        ui.add_space(6.);
+        ui.separator();
+        ui.add_space(3.);
+        if detailed {
+            ui.spacing_mut().interact_size.y = 24.;
+            ui.spacing_mut().item_spacing.y = 7.;
+            ui.horizontal(|ui| controls::heading(ui, t, Icon::Down, "接收设置"));
+            if controls::switch(ui, t, "显示时间戳", &mut self.show_timestamp).changed() {
+                self.rx_dirty = true;
+            }
+            controls::switch(ui, t, "自动滚动", &mut self.is_auto_scroll);
+            ui.separator();
+            ui.horizontal(|ui| controls::heading(ui, t, Icon::Up, "发送设置"));
+            controls::switch(ui, t, "追加 CRLF", &mut self.add_crlf);
+            ui.separator();
+        }
+        ui.horizontal(|ui| controls::heading(ui, t, Icon::Chart, "传输统计"));
+        for (kind, color, key, bytes) in [
+            (Icon::Down, t.logo_color, "接收", self.rx_bytes),
+            (
+                Icon::Up,
+                egui::Color32::from_rgb(31, 168, 112),
+                "发送",
+                self.tx_bytes,
+            ),
+        ] {
+            ui.horizontal_wrapped(|ui| {
+                let (r, _) = ui.allocate_exact_size(egui::Vec2::splat(16.), egui::Sense::hover());
+                controls::icon(ui.painter(), r.center(), 15., kind, color);
+                label(ui, key);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(format!("{bytes} B"))
+                });
+            });
         }
     }
 
-    fn show_content(&mut self, ui: &mut egui::Ui, state: &GlobalState, tx: &Sender<AppEvent>) {
-        self.handle_background_events(tx);
+    fn mode(ui: &mut egui::Ui, t: &ThemeConfig, mode: &mut DisplayMode) -> bool {
+        let old = *mode;
+        if ui.available_width() < 120. {
+            let label = if old == DisplayMode::Hex {
+                "HEX"
+            } else {
+                "ASCII"
+            };
+            if ui
+                .small_button(label)
+                .on_hover_text("切换 ASCII / HEX")
+                .clicked()
+            {
+                *mode = if old == DisplayMode::Hex {
+                    DisplayMode::Ascii
+                } else {
+                    DisplayMode::Hex
+                };
+            }
+            return old != *mode;
+        }
+        if let Some(i) = controls::segments(
+            ui,
+            t,
+            ["ASCII", "HEX"],
+            None,
+            Some(usize::from(old == DisplayMode::Hex)),
+            116.,
+        ) {
+            *mode = if i == 0 {
+                DisplayMode::Ascii
+            } else {
+                DisplayMode::Hex
+            };
+        }
+        old != *mode
+    }
 
-        if self.rx_dirty {
+    fn receive(&mut self, ui: &mut egui::Ui, t: &ThemeConfig, detailed: bool) {
+        let w = ui.available_width();
+        ui.horizontal(|ui| {
+            controls::heading(
+                ui,
+                t,
+                Icon::Wave,
+                if detailed {
+                    "收发记录"
+                } else {
+                    "数据接收"
+                },
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if w > 220. && controls::tool(ui, t, Icon::Trash, "清空显示").clicked() {
+                    self.rx_buffer.clear();
+                    self.cached_rx_lines.clear();
+                    self.rx_dirty = false;
+                }
+                if w > 310. && controls::tool(ui, t, Icon::Copy, "复制全部记录").clicked() {
+                    ui.ctx().copy_text(self.cached_rx_lines.join("\n"));
+                }
+                if w > 480. || (self.paused && w > 405.) {
+                    if detailed || self.paused {
+                        let label = if self.paused {
+                            "继续显示"
+                        } else {
+                            "暂停显示"
+                        };
+                        ui.toggle_value(&mut self.paused, label);
+                    } else {
+                        controls::switch(ui, t, "自动滚动", &mut self.is_auto_scroll);
+                        if w > 540.
+                            && controls::switch(ui, t, "时间戳", &mut self.show_timestamp).changed()
+                        {
+                            self.rx_dirty = true;
+                        }
+                    }
+                    ui.separator();
+                }
+                if Self::mode(ui, t, &mut self.rx_display_mode) {
+                    self.rx_dirty = true;
+                }
+            });
+        });
+        ui.add_space(3.);
+        ui.separator();
+        ui.add_space(3.);
+        let area = ui.available_rect_before_wrap();
+        if !area.is_positive() {
+            return;
+        }
+        if self.cached_rx_lines.is_empty() {
+            let p = ui.painter();
+            let c = area.center();
+            let large = area.height() > 145. && w > 260.;
+            if large {
+                let center = c - egui::vec2(0., 31.);
+                p.circle_filled(center, 32., t.logo_color.gamma_multiply(0.08));
+                controls::icon(p, center, 32., Icon::Wave, t.logo_color);
+            }
+            let (title, sub) = if self.paused {
+                ("已暂停显示", "点击继续显示，查看最新数据")
+            } else if self.is_open {
+                ("等待数据", "串口已连接，收到的数据将在这里显示")
+            } else {
+                ("等待连接", "选择串口并打开连接，即可接收数据")
+            };
+            p.text(
+                c + egui::vec2(0., if large { 24. } else { 0. }),
+                egui::Align2::CENTER_CENTER,
+                title,
+                egui::FontId::proportional(17.),
+                t.text_color,
+            );
+            if large {
+                p.text(
+                    c + egui::vec2(0., 51.),
+                    egui::Align2::CENTER_CENTER,
+                    sub,
+                    egui::FontId::proportional(14.),
+                    controls::muted(t),
+                );
+            }
+        } else {
+            let row_h = ui.text_style_height(&egui::TextStyle::Monospace);
+            egui::ScrollArea::both()
+                .id_salt("rx")
+                .auto_shrink([false, false])
+                .stick_to_bottom(self.is_auto_scroll)
+                .show_rows(ui, row_h, self.cached_rx_lines.len(), |ui, rows| {
+                    for i in rows {
+                        let text = &self.cached_rx_lines[i];
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(text).monospace().color(
+                                if text.contains(">>> ") {
+                                    t.logo_color
+                                } else {
+                                    t.text_color
+                                },
+                            ))
+                            .extend(),
+                        );
+                    }
+                });
+        }
+    }
+
+    fn send(&mut self, ui: &mut egui::Ui, t: &ThemeConfig, tx: &Sender<AppEvent>, detailed: bool) {
+        let w = ui.available_width();
+        if ui.available_height() > 72. {
+            ui.horizontal(|ui| {
+                controls::heading(ui, t, Icon::Send, "数据发送");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    Self::mode(ui, t, &mut self.tx_display_mode);
+                    if !detailed && w > 410. {
+                        controls::switch(ui, t, "追加 CRLF", &mut self.add_crlf);
+                    }
+                });
+            });
+            ui.add_space(3.);
+        }
+        let area = ui.available_rect_before_wrap();
+        if !area.is_positive() {
+            return;
+        }
+        let mut send_rect = area;
+        send_rect.set_left(area.right() - (w * 0.18).clamp(54., 96.));
+        let mut input = area;
+        input.set_right(send_rect.left());
+        let input = egui::Rect::from_min_max(input.min, input.max - egui::vec2(10., 0.));
+        let mut enter = false;
+        let mut focused = false;
+        if input.is_positive() {
+            ui.painter().rect(
+                input,
+                8,
+                t.widget_bg_color,
+                controls::line(t),
+                egui::StrokeKind::Inside,
+            );
+            let hint = if input.width() < 250. {
+                if self.tx_display_mode == DisplayMode::Hex {
+                    "输入 HEX"
+                } else {
+                    "输入数据"
+                }
+            } else if self.tx_display_mode == DisplayMode::Hex {
+                "输入十六进制数据，例如 01 03 FF"
+            } else {
+                "输入数据，按 Ctrl + Enter 发送"
+            };
+            let inner = input.shrink2(egui::vec2(10., 6.));
+            if inner.is_positive() {
+                ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+                    ui.set_clip_rect(inner);
+                    egui::ScrollArea::vertical().id_salt("tx").show(ui, |ui| {
+                        let id = ui.make_persistent_id("tx_text");
+                        if ui.memory(|m| m.has_focus(id)) {
+                            enter = ui.input_mut(|i| {
+                                i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter)
+                            });
+                        }
+                        let response = ui.add_sized(
+                            inner.size(),
+                            egui::TextEdit::multiline(&mut self.tx_text)
+                                .id(id)
+                                .hint_text(hint)
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(1)
+                                .frame(egui::Frame::NONE),
+                        );
+                        focused = response.has_focus();
+                    });
+                });
+            }
+        }
+        if focused {
+            ui.painter().rect_stroke(
+                input,
+                8,
+                egui::Stroke::new(1., t.logo_color),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let can_send = self.is_open && !self.tx_text.is_empty();
+        let response =
+            ui.put(
+                send_rect,
+                egui::Button::new(egui::RichText::new("发送").size(15.).strong().color(
+                    if can_send {
+                        egui::Color32::WHITE
+                    } else {
+                        controls::muted(t)
+                    },
+                ))
+                .fill(if can_send {
+                    t.logo_color
+                } else {
+                    t.widget_bg_color
+                })
+                .corner_radius(8),
+            );
+        if (response.clicked() || enter) && can_send {
+            self.send_data(tx);
+        }
+        if !can_send {
+            response.on_hover_text(if self.is_open {
+                "请输入发送内容"
+            } else {
+                "请先打开串口"
+            });
+        }
+    }
+
+    pub(super) fn show_content(
+        &mut self,
+        ui: &mut egui::Ui,
+        state: &GlobalState,
+        tx: &Sender<AppEvent>,
+        layout: &mut ThreePanelLayout,
+        detailed: bool,
+    ) {
+        if !detailed {
+            self.paused = false;
+        }
+        if self.rx_dirty && !self.paused {
             self.rebuild_rx_cache();
             self.rx_dirty = false;
         }
-
-        let theme = &state.theme;
-        let heading_f32 = theme.heading_font_size as f32;
-        let body_f32 = theme.body_font_size as f32;
-        let spacing: f32 = theme.ui_spacing;
-
-        let bg_c = theme.title_bg_color;
-        let panel_bg = egui::Color32::from_rgba_unmultiplied(
-            bg_c.r(),
-            bg_c.g(),
-            bg_c.b(),
-            (bg_c.a() as f32 * theme.bg_opacity) as u8,
-        );
-        let r = theme.ui_rounding;
-        let margin = spacing.max(r as f32).max(4.0);
-        let radius = egui::CornerRadius::same(r);
-
-        let total_rect = ui.available_rect_before_wrap();
-        let rects = self.layout.compute(total_rect, spacing);
-
-        let render_panel = |ui: &mut egui::Ui,
-                            rect: egui::Rect,
-                            title: &str,
-                            with_scroll: bool,
-                            content: &mut dyn FnMut(&mut egui::Ui)| {
-            if !rect.is_positive() {
-                return;
-            }
-            ui.painter().rect_filled(rect, radius, panel_bg);
-            let inner_rect = rect.shrink(margin);
-            if inner_rect.is_positive() {
-                // 将剪裁区域向外扩展3个像素，专门留给边框(Stroke)渲染，防止最外圈边框被截断
-                let clip_rect = inner_rect.expand(3.0);
-                ui.scope_builder(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
-                    ui.set_clip_rect(clip_rect);
-                    ui.heading(
-                        egui::RichText::new(title)
-                            .size(heading_f32)
-                            .color(theme.text_color),
-                    );
-                    ui.add_space(15.0);
-                    if with_scroll {
-                        egui::ScrollArea::vertical()
-                            .id_salt(title)
-                            .auto_shrink([false, false])
-                            .show(ui, content);
+        let t = &state.theme;
+        let rects = layout.compute(ui.available_rect_before_wrap(), t.ui_spacing);
+        let panel =
+            |ui: &mut egui::Ui, rect: egui::Rect, id: &str, body: &mut dyn FnMut(&mut egui::Ui)| {
+                if !rect.is_positive() {
+                    return;
+                }
+                ui.painter().rect(
+                    rect,
+                    t.ui_rounding,
+                    t.title_bg_color.gamma_multiply(t.bg_opacity),
+                    controls::line(t),
+                    egui::StrokeKind::Inside,
+                );
+                let inner = rect.shrink2(egui::vec2(
+                    (rect.width() * 0.07).min(17.),
+                    (rect.height() * 0.1).min(14.),
+                ));
+                ui.scope_builder(egui::UiBuilder::new().id_salt(id).max_rect(inner), |ui| {
+                    ui.shrink_clip_rect(inner.expand(2.));
+                    body(ui);
+                });
+            };
+        panel(ui, rects.a, "connection", &mut |ui| {
+            ui.horizontal(|ui| {
+                controls::heading(
+                    ui,
+                    t,
+                    Icon::Sliders,
+                    if detailed {
+                        "串口设置"
                     } else {
-                        content(ui);
-                    }
-                });
-            }
-        };
-
-        // 渲染 A 区域 (左侧配置栏)
-        render_panel(ui, rects.a, "⚙ 串口与设置", true, &mut |ui| {
-            egui::Grid::new("serial_config_grid")
-                .num_columns(2)
-                .spacing([8.0, 12.0])
-                .show(ui, |ui| {
-                    ui.label(
-                        egui::RichText::new("串口号:")
-                            .color(theme.text_color)
-                            .size(body_f32),
-                    );
-                    ui.horizontal(|ui| {
-                        let btn_width = 28.0;
-                        egui::ComboBox::from_id_salt("port_select")
-                            .width(ui.available_width() - btn_width)
-                            .selected_text(&self.selected_port)
-                            .show_ui(ui, |ui| {
-                                for port in &self.available_ports {
-                                    ui.selectable_value(
-                                        &mut self.selected_port,
-                                        port.clone(),
-                                        port,
-                                    );
-                                }
-                            });
-                        if ui.button("🔄").on_hover_text("刷新").clicked() {
-                            self.refresh_ports();
-                        }
-                    });
-                    ui.end_row();
-
-                    ui.label(
-                        egui::RichText::new("波特率:")
-                            .color(theme.text_color)
-                            .size(body_f32),
-                    );
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.baud_rate_str)
-                            .desired_width(ui.available_width()),
-                    );
-                    ui.end_row();
-
-                    ui.label(
-                        egui::RichText::new("数据位:")
-                            .color(theme.text_color)
-                            .size(body_f32),
-                    );
-                    egui::ComboBox::from_id_salt("data_bits")
-                        .width(ui.available_width())
-                        .selected_text(match self.data_bits {
-                            serialport::DataBits::Five => "5",
-                            serialport::DataBits::Six => "6",
-                            serialport::DataBits::Seven => "7",
-                            serialport::DataBits::Eight => "8",
-                        })
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut self.data_bits,
-                                serialport::DataBits::Eight,
-                                "8",
-                            );
-                            ui.selectable_value(
-                                &mut self.data_bits,
-                                serialport::DataBits::Seven,
-                                "7",
-                            );
-                            ui.selectable_value(
-                                &mut self.data_bits,
-                                serialport::DataBits::Six,
-                                "6",
-                            );
-                            ui.selectable_value(
-                                &mut self.data_bits,
-                                serialport::DataBits::Five,
-                                "5",
-                            );
-                        });
-                    ui.end_row();
-
-                    ui.label(
-                        egui::RichText::new("校验位:")
-                            .color(theme.text_color)
-                            .size(body_f32),
-                    );
-                    egui::ComboBox::from_id_salt("parity")
-                        .width(ui.available_width())
-                        .selected_text(match self.parity {
-                            serialport::Parity::None => "None",
-                            serialport::Parity::Even => "Even",
-                            serialport::Parity::Odd => "Odd",
-                        })
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.parity, serialport::Parity::None, "None");
-                            ui.selectable_value(&mut self.parity, serialport::Parity::Even, "Even");
-                            ui.selectable_value(&mut self.parity, serialport::Parity::Odd, "Odd");
-                        });
-                    ui.end_row();
-
-                    ui.label(
-                        egui::RichText::new("停止位:")
-                            .color(theme.text_color)
-                            .size(body_f32),
-                    );
-                    egui::ComboBox::from_id_salt("stop_bits")
-                        .width(ui.available_width())
-                        .selected_text(match self.stop_bits {
-                            serialport::StopBits::One => "1",
-                            serialport::StopBits::Two => "2",
-                        })
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut self.stop_bits,
-                                serialport::StopBits::One,
-                                "1",
-                            );
-                            ui.selectable_value(
-                                &mut self.stop_bits,
-                                serialport::StopBits::Two,
-                                "2",
-                            );
-                        });
-                    ui.end_row();
-                });
-
-            ui.add_space(16.0);
-
-            let btn_text = if self.is_connecting {
-                "正在连接..."
-            } else if self.is_open {
-                "关闭串口"
-            } else {
-                "打开串口"
-            };
-            let btn_color = if self.is_open {
-                egui::Color32::from_rgb(200, 80, 80)
-            } else {
-                theme.scrollbar_color
-            };
-
-            ui.add_sized(
-                [ui.available_width(), 36.0],
-                egui::Button::new(
-                    egui::RichText::new(btn_text)
-                        .color(if self.is_open {
-                            egui::Color32::WHITE
-                        } else {
-                            theme.text_color
-                        })
-                        .size(16.0),
+                        "控制面板"
+                    },
                 )
-                .fill(btn_color)
-                .corner_radius(theme.ui_rounding),
-            )
-            .clicked()
-            .then(|| self.toggle_port(tx, ui.ctx().clone()));
-
-            ui.add_space(24.0);
-            ui.separator();
-            ui.add_space(16.0);
-
-            ui.heading(
-                egui::RichText::new("📥 接收设置")
-                    .color(theme.text_color)
-                    .size(body_f32 * 1.2),
-            );
-            ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .radio_value(&mut self.rx_display_mode, DisplayMode::Ascii, "ASCII")
-                    .changed()
-                {
-                    self.rx_dirty = true;
-                }
-                if ui
-                    .radio_value(&mut self.rx_display_mode, DisplayMode::Hex, "HEX")
-                    .changed()
-                {
-                    self.rx_dirty = true;
-                }
             });
-            if ui
-                .checkbox(&mut self.show_timestamp, "显示时间戳")
-                .changed()
-            {
-                self.rx_dirty = true;
-            }
-            ui.checkbox(&mut self.is_auto_scroll, "自动滚动到最新");
-
-            ui.add_space(24.0);
+            ui.add_space(6.);
             ui.separator();
-            ui.add_space(16.0);
-
-            ui.heading(
-                egui::RichText::new("📤 发送设置")
-                    .color(theme.text_color)
-                    .size(body_f32 * 1.2),
-            );
-            ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.radio_value(&mut self.tx_display_mode, DisplayMode::Ascii, "ASCII");
-                ui.radio_value(&mut self.tx_display_mode, DisplayMode::Hex, "HEX");
-            });
-            ui.checkbox(&mut self.add_crlf, "追加回车换行 (CRLF)");
+            ui.add_space(6.);
+            egui::ScrollArea::vertical()
+                .id_salt("settings")
+                .auto_shrink([false, false])
+                .show(ui, |ui| self.config(ui, t, tx, detailed));
         });
+        layout.handle_a_splitter(ui, &rects, tx);
+        panel(ui, rects.b, "receive", &mut |ui| {
+            self.receive(ui, t, detailed)
+        });
+        layout.handle_c_splitter(ui, &rects, tx);
+        panel(ui, rects.c, "send", &mut |ui| {
+            self.send(ui, t, tx, detailed)
+        });
+        layout.allocate(ui, &rects);
+    }
+}
 
-        self.layout.handle_a_splitter(ui, &rects, tx);
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-        // 渲染 B 区域 (接收区) - 内联展开以使用 show_rows
-        if rects.b.is_positive() {
-            ui.painter().rect_filled(rects.b, radius, panel_bg);
+    #[test]
+    fn failed_queue_preserves_draft_and_history() {
+        let (tx, rx) = flume::bounded(1);
+        let mut term = Terminal {
+            is_open: true,
+            tx_text: "hello".into(),
+            ..Terminal::default()
+        };
+        term.send_data(&tx);
+        assert_eq!(term.tx_text, "hello");
+        assert!(term.rx_buffer.is_empty());
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(AppEvent::ToastRequest { is_error: true, .. })
+        ));
+    }
 
-            // --- 新增：光标交互逻辑 ---
-            // 捕获区域 B 的交互，Sense::hover() 即可检测鼠标悬停
-            let rx_resp = ui.interact(rects.b, ui.id().with("rx_area_interact"), egui::Sense::click_and_drag());
-            if rx_resp.hovered() || rx_resp.dragged() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
-            }
-
-            let inner = rects.b.shrink(margin);
-            if inner.is_positive() {
-                let clip_rect = inner.expand(3.0);
-                ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
-                    ui.set_clip_rect(clip_rect);
-                    ui.horizontal(|ui| {
-                        ui.heading(
-                            egui::RichText::new("📋 接收数据区")
-                                .size(heading_f32)
-                                .color(theme.text_color),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 12.0;
-
-                            let draw_btn =
-                                |ui: &mut egui::Ui, text: &str, base: egui::Color32| -> bool {
-                                    let mut result = false;
-                                    ui.scope(|ui| {
-                                        let hover_c = egui::Color32::from_rgba_unmultiplied(
-                                            base.r().saturating_add(30),
-                                            base.g().saturating_add(30),
-                                            base.b().saturating_add(30),
-                                            255,
-                                        );
-                                        let active_c = egui::Color32::from_rgba_unmultiplied(
-                                            base.r().saturating_sub(20),
-                                            base.g().saturating_sub(20),
-                                            base.b().saturating_sub(20),
-                                            255,
-                                        );
-                                        let v = &mut ui.style_mut().visuals;
-                                        v.widgets.inactive.weak_bg_fill = base;
-                                        v.widgets.inactive.bg_fill = base;
-                                        v.widgets.hovered.weak_bg_fill = hover_c;
-                                        v.widgets.hovered.bg_fill = hover_c;
-                                        v.widgets.active.weak_bg_fill = active_c;
-                                        v.widgets.active.bg_fill = active_c;
-                                        v.widgets.inactive.bg_stroke = egui::Stroke::NONE;
-                                        v.widgets.hovered.bg_stroke = egui::Stroke::NONE;
-                                        v.widgets.active.bg_stroke = egui::Stroke::NONE;
-
-                                        let btn = egui::Button::new(
-                                            egui::RichText::new(text)
-                                                .color(theme.text_color)
-                                                .size(body_f32 * 1.1),
-                                        )
-                                        .corner_radius(theme.ui_rounding)
-                                        .min_size(egui::vec2(0.0, 28.0));
-
-                                        if ui.add(btn).clicked() {
-                                            result = true;
-                                        }
-                                    });
-                                    result
-                                };
-
-                            if draw_btn(ui, "清空显示", theme.btn_close_bg) {
-                                self.rx_buffer.clear();
-                                self.rx_dirty = true;
-                            }
-                            if draw_btn(ui, "数据筛选", theme.btn_ai_bg) {
-                                // TODO: 数据筛选逻辑
-                            }
-                            if draw_btn(ui, "文字高亮", theme.btn_min_bg) {
-                                // TODO: 文字高亮逻辑
-                            }
-                        });
-                    });
-                    ui.add_space(15.0);
-
-                    // 为接收数据区增加一个底板，使其和发送区输入框的视觉效果保持一致
-                    let available_for_text = ui.available_size();
-                    let text_bg_rect =
-                        egui::Rect::from_min_size(ui.cursor().min, available_for_text);
-                    ui.painter().rect_filled(
-                        text_bg_rect,
-                        theme.ui_rounding,
-                        theme.widget_bg_color,
-                    );
-
-                    let inner_text_bg = text_bg_rect.shrink(theme.ui_rounding as f32);
-                    if inner_text_bg.is_positive() {
-                        ui.scope_builder(egui::UiBuilder::new().max_rect(inner_text_bg), |ui| {
-                            let mut scroll =
-                                egui::ScrollArea::vertical().auto_shrink([false, false]);
-                            if self.is_auto_scroll {
-                                scroll = scroll.stick_to_bottom(true);
-                            }
-
-                            // O(1) 终极渲染优化：只渲染屏幕可见的数据行
-                            scroll.show_rows(
-                                ui,
-                                ui.text_style_height(&egui::TextStyle::Monospace),
-                                self.cached_rx_lines.len(),
-                                |ui, row_range| {
-                                    for row in row_range {
-                                        ui.label(
-                                            egui::RichText::new(&self.cached_rx_lines[row])
-                                                .color(theme.text_color)
-                                                .family(egui::FontFamily::Monospace),
-                                        );
-                                    }
-                                },
-                            );
-                        });
-                    }
-                    ui.allocate_rect(text_bg_rect, egui::Sense::hover());
-                });
-            }
-        }
-
-        self.layout.handle_c_splitter(ui, &rects, tx);
-
-        // 渲染 C 区域 (发送区) — 内联展开以支持标题栏控制组件
-        if rects.c.is_positive() {
-            ui.painter().rect_filled(rects.c, radius, panel_bg);
-            let inner = rects.c.shrink(margin);
-            if inner.is_positive() {
-                let clip_rect = inner.expand(3.0);
-                ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
-                    ui.set_clip_rect(clip_rect);
-
-                    // 标题行：左侧标题 + 右侧发送模式切换
-                    ui.horizontal(|ui| {
-                        ui.heading(
-                            egui::RichText::new("⌨ 数据发送区")
-                                .size(heading_f32)
-                                .color(theme.text_color),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            let mode_btn = |ui: &mut egui::Ui,
-                                            label: &str,
-                                            target: SendMode,
-                                            current: SendMode,
-                                            base: egui::Color32|
-                             -> bool {
-                                let is_active = current == target;
-                                let fill = if is_active {
-                                    base
-                                } else {
-                                    egui::Color32::from_rgba_unmultiplied(
-                                        base.r(),
-                                        base.g(),
-                                        base.b(),
-                                        80,
-                                    )
-                                };
-                                let hover_c = egui::Color32::from_rgba_unmultiplied(
-                                    base.r().saturating_add(30),
-                                    base.g().saturating_add(30),
-                                    base.b().saturating_add(30),
-                                    255,
-                                );
-                                let mut clicked = false;
-                                ui.scope(|ui| {
-                                    let v = &mut ui.style_mut().visuals;
-                                    v.widgets.inactive.weak_bg_fill = fill;
-                                    v.widgets.inactive.bg_fill = fill;
-                                    v.widgets.hovered.weak_bg_fill = hover_c;
-                                    v.widgets.hovered.bg_fill = hover_c;
-                                    v.widgets.active.weak_bg_fill = base;
-                                    v.widgets.active.bg_fill = base;
-                                    v.widgets.inactive.bg_stroke = egui::Stroke::NONE;
-                                    v.widgets.hovered.bg_stroke = egui::Stroke::NONE;
-                                    v.widgets.active.bg_stroke = egui::Stroke::NONE;
-
-                                    let btn = egui::Button::new(
-                                        egui::RichText::new(label)
-                                            .color(theme.text_color)
-                                            .size(body_f32),
-                                    )
-                                    .corner_radius(theme.ui_rounding)
-                                    .min_size(egui::vec2(0.0, 24.0));
-                                    if ui.add(btn).clicked() {
-                                        clicked = true;
-                                    }
-                                });
-                                clicked
-                            };
-
-                            // 从右往左排列
-                            if mode_btn(
-                                ui,
-                                "多条发送",
-                                SendMode::Multi,
-                                self.send_mode,
-                                theme.btn_set_bg,
-                            ) {
-                                self.send_mode = SendMode::Multi;
-                            }
-                            if mode_btn(
-                                ui,
-                                "单条发送",
-                                SendMode::Single,
-                                self.send_mode,
-                                theme.btn_ai_bg,
-                            ) {
-                                self.send_mode = SendMode::Single;
-                            }
-                        });
-                    });
-                    ui.add_space(8.0);
-
-                    // 输入区 + 发送按钮
-                    let available = ui.available_size();
-                    let btn_width = 80.0;
-                    let btn_height = available.y;
-                    let text_width = (available.x - btn_width - spacing).max(0.0);
-
-                    let start_pos = ui.cursor().min;
-                    let text_rect =
-                        egui::Rect::from_min_size(start_pos, egui::vec2(text_width, available.y));
-                    let send_btn_rect = egui::Rect::from_min_size(
-                        egui::pos2(start_pos.x + text_width + spacing, start_pos.y),
-                        egui::vec2(btn_width, btn_height),
-                    );
-
-                    ui.painter()
-                        .rect_filled(text_rect, theme.ui_rounding, theme.widget_bg_color);
-                    let inner_text_rect = text_rect.shrink(theme.ui_rounding as f32);
-                    if inner_text_rect.is_positive() {
-                        ui.scope_builder(egui::UiBuilder::new().max_rect(inner_text_rect), |ui| {
-                            // 仅在内容区较矮（约 2 行以内高度）时垂直居中，
-                            // 用户拖高发送区后按正常顶部对齐，符合输入直觉
-                            let line_h = ui.text_style_height(&egui::TextStyle::Monospace);
-                            let num_lines = self.tx_text.split('\n').count().max(1);
-                            let compact = inner_text_rect.height() <= line_h * 3.0;
-
-                            let content_h = num_lines as f32 * line_h;
-                            let top_pad = if compact {
-                                ((inner_text_rect.height() - content_h) / 2.0).max(0.0)
-                            } else {
-                                0.0
-                            };
-                            let bottom_pad =
-                                (inner_text_rect.height() - content_h - top_pad).max(0.0);
-
-                            let text_edit = egui::TextEdit::multiline(&mut self.tx_text)
-                                .frame(false)
-                                .font(egui::TextStyle::Monospace)
-                                .desired_width(f32::INFINITY)
-                                .margin(egui::Margin {
-                                    left: 0,
-                                    right: 0,
-                                    top: top_pad as i8,
-                                    bottom: bottom_pad as i8,
-                                });
-
-                            // 使用 add_sized 铺满整个区域，结合动态 margin 实现完美的居中。
-                            // 这种做法让 TextEdit 原生接管整个空白区域的点击，
-                            // 完美解决只闪烁但不进入输入状态（无法调出 IME、光标不会定位到末尾）的问题。
-                            let resp = ui.add_sized(ui.available_size(), text_edit);
-
-                            if resp.has_focus()
-                                && ui.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Enter))
-                            {
-                                self.send_data(tx);
-                            }
-                        });
-                    }
-
-                    if send_btn_rect.is_positive() {
-                        ui.scope_builder(egui::UiBuilder::new().max_rect(send_btn_rect), |ui| {
-                            let btn = ui.add_sized(
-                                send_btn_rect.size(),
-                                egui::Button::new(
-                                    egui::RichText::new("发 送")
-                                        .color(theme.text_color)
-                                        .size(16.0),
-                                )
-                                .fill(theme.scrollbar_color)
-                                .corner_radius(theme.ui_rounding),
-                            );
-                            if btn.clicked() {
-                                self.send_data(tx);
-                            }
-                        });
-                    }
-
-                    ui.allocate_rect(
-                        egui::Rect::from_min_size(start_pos, available),
-                        egui::Sense::hover(),
-                    );
-                });
-            }
-        }
-
-        self.layout.allocate(ui, &rects);
+    #[test]
+    fn sent_bytes_are_counted_only_after_confirmation() {
+        let (tx, _rx) = flume::bounded(1);
+        let (commands, receiver) = flume::bounded(1);
+        let (events, queue) = flume::bounded(2);
+        let mut term = Terminal {
+            is_open: true,
+            tx_text: "01 FE".into(),
+            tx_display_mode: DisplayMode::Hex,
+            add_crlf: true,
+            bg_tx: commands,
+            bg_rx: queue,
+            ..Terminal::default()
+        };
+        term.send_data(&tx);
+        let Ok(BackgroundCommand::Send(bytes)) = receiver.try_recv() else {
+            panic!("未发送数据")
+        };
+        assert_eq!(bytes, [1, 254, 13, 10]);
+        assert_eq!(term.tx_bytes, 0);
+        assert!(term.rx_buffer.is_empty());
+        events.send(BackgroundEvent::Sent(bytes)).unwrap();
+        events
+            .send(BackgroundEvent::DataReceived(b"ok".to_vec()))
+            .unwrap();
+        term.handle_background_events(&tx);
+        assert_eq!((term.tx_bytes, term.rx_bytes), (4, 2));
+        assert_eq!(term.rx_buffer.len(), 2);
     }
 }

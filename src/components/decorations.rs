@@ -2,7 +2,7 @@ use crate::core::theme::*;
 use eframe::egui;
 use std::f32::consts::PI;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WindowButton {
     Close,
     Maximize,
@@ -17,6 +17,14 @@ pub fn draw_flower_logo(
     title_h: f32,
     color: egui::Color32,
 ) {
+    let size = title_h * 0.58;
+    painter.rect_filled(
+        egui::Rect::from_center_size(center, egui::Vec2::splat(size)),
+        (size * 0.29) as u8,
+        color,
+    );
+    let color = egui::Color32::WHITE.gamma_multiply(color.a() as f32 / 255.);
+    let title_h = title_h * 0.68;
     let logo_outer_r = title_h * LOGO_OUTER_RATIO;
     let logo_inner_r = logo_outer_r * LOGO_INNER_RATIO;
     let logo_stroke_w = (title_h * LOGO_STROKE_RATIO).max(1.5);
@@ -51,7 +59,7 @@ pub fn draw_window_control_icon(
     color: egui::Color32,
     is_maximized: bool,
 ) {
-    let line_w = radius * BTN_ICON_RATIO;
+    let line_w = (radius * BTN_ICON_RATIO).clamp(1.1, 1.65);
     let draw_rounded_line = |p1: egui::Pos2, p2: egui::Pos2, width: f32| {
         painter.line_segment([p1, p2], egui::Stroke::new(width, color));
         painter.circle_filled(p1, width / 2.0, color);

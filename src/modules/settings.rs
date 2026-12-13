@@ -128,7 +128,7 @@ impl AppModule for SettingsModule {
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
 
-                    ui.heading(egui::RichText::new("⚙ 系统与外观设置").size(heading_f32).color(text_color).strong());
+                    ui.heading(egui::RichText::new("系统与外观设置").size(heading_f32).color(text_color).strong());
                     ui.add_space(spacing);
 
                     let original_style = ui.style().clone();
@@ -149,13 +149,17 @@ impl AppModule for SettingsModule {
 
                         egui::ScrollArea::both().id_salt("settings_scroll").auto_shrink([false, false]).show(ui, |ui| {
                             ui.set_style(original_style);
+                            ui.spacing_mut().slider_width = (ui.available_width()*0.32).clamp(100.,330.);
+                            ui.visuals_mut().widgets.inactive.bg_fill=self.local_theme.title_bg_color;
+                            ui.visuals_mut().widgets.inactive.weak_bg_fill=self.local_theme.title_bg_color;
+                            ui.visuals_mut().extreme_bg_color=text_color.gamma_multiply(0.12);
 
                             let card_bg = {
                                 let c = self.local_theme.widget_bg_color;
                                 egui::Color32::from_rgba_unmultiplied(
-                                    c.r(), 
-                                    c.g(), 
-                                    c.b(), 
+                                    c.r(),
+                                    c.g(),
+                                    c.b(),
                                     (180.0 * self.local_theme.bg_opacity) as u8
                                 )
                             };
@@ -174,14 +178,14 @@ impl AppModule for SettingsModule {
                             ui.vertical(|ui| {
                                 // ── 卡片1：常规设置（数据/主题 + 窗口行为）──
                                 card_frame.show(ui, |ui| {
-                                    ui.heading(egui::RichText::new("🛠 常规设置").size(card_heading_size).color(text_color).strong());
+                                    ui.heading(egui::RichText::new("常规设置").size(card_heading_size).color(text_color).strong());
                                     ui.add_space(spacing * 0.6);
                                     ui.separator();
                                     ui.add_space(spacing * 0.6);
 
                                     make_grid("grid_general").show(ui, |ui| {
                                         ui.label(label("全局重置:"));
-                                        if ui.button("✨ 一键恢复默认设置").clicked() {
+                                        if ui.button("恢复默认设置").clicked() {
                                             tracing::info!(target: "settings", action = "reset_to_defaults");
                                             self.local_theme = ThemeConfig::default();
                                             self.local_drag_transparent_enabled = true;
@@ -193,7 +197,7 @@ impl AppModule for SettingsModule {
 
                                         ui.label(label("主题管理:"));
                                         ui.horizontal(|ui| {
-                                            if ui.button("📂 从文件加载...").clicked() && self.theme_receiver.is_none() {
+                                            if ui.button("载入主题…").clicked() && self.theme_receiver.is_none() {
                                                 tracing::info!(target: "settings", action = "theme_file_dialog_opened");
                                                 if let Some(path) = rfd::FileDialog::new()
                                                     .add_filter("JSON Theme", &["json"])
@@ -231,7 +235,7 @@ impl AppModule for SettingsModule {
                                         ui.end_row();
 
                                         ui.label(label("拖动时全透明:"));
-                                        let drag_resp = ui.checkbox(&mut self.local_drag_transparent_enabled, label("开启"));
+                                        let drag_resp = crate::components::controls::switch(ui,&self.local_theme,"开启",&mut self.local_drag_transparent_enabled);
                                         if drag_resp.changed() { drag_changed = true; }
                                         drag_resp.on_hover_text("长按 Alt 键可临时全透明窗口");
                                         ui.end_row();
@@ -241,7 +245,7 @@ impl AppModule for SettingsModule {
 
                                 // ── 卡片2：外观与排版（尺寸 + 色彩/阴影）──
                                 card_frame.show(ui, |ui| {
-                                    ui.heading(egui::RichText::new("🎨 外观与排版").size(card_heading_size).color(text_color).strong());
+                                    ui.heading(egui::RichText::new("外观与排版").size(card_heading_size).color(text_color).strong());
                                     ui.add_space(spacing * 0.6);
                                     ui.separator();
                                     ui.add_space(spacing * 0.6);
