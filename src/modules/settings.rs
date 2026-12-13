@@ -109,64 +109,66 @@ impl SettingsModule {
         let width = (available.x - 64.).clamp(248., 820.);
         let height = (available.y - 64.).clamp(178., 390.);
         let wide = width >= 530.;
-        let modal = egui::Modal::new(egui::Id::unique("settings-modal"))
-            .backdrop_color(egui::Color32::TRANSPARENT)
-            .frame(controls::modal_frame(theme))
-            .show(ctx, |ui| {
-                ui.set_width(width);
-                ui.horizontal(|ui| {
-                    ui.heading(
-                        egui::RichText::new("设置")
-                            .size(theme.heading_font_size as f32)
-                            .strong(),
+        let modal = controls::modal(egui::Id::unique("settings-modal"), theme).show(ctx, |ui| {
+            ui.set_width(width);
+            ui.horizontal(|ui| {
+                ui.heading(
+                    egui::RichText::new("设置")
+                        .size(theme.heading_font_size as f32)
+                        .strong(),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if controls::tool(ui, theme, Icon::Close, "关闭设置", None).clicked() {
+                        ui.close();
+                    }
+                });
+            });
+            ui.separator();
+
+            if wide {
+                ui.horizontal_top(|ui| {
+                    let body_height = height - 38.;
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(174., body_height),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_width(174.);
+                            self.search(ui, theme);
+                            ui.add_space(4.);
+                            for category in Category::ALL {
+                                if sidebar_item(ui, theme, category, self.category == category) {
+                                    self.category = category;
+                                    self.query.clear();
+                                }
+                            }
+                        },
                     );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if controls::tool(ui, theme, Icon::Close, "关闭设置", None).clicked() {
-                            ui.close();
+                    ui.separator();
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), body_height),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| self.body(ui, state, tx, body_height),
+                    );
+                });
+            } else {
+                self.search(ui, theme);
+                ui.horizontal(|ui| {
+                    ui.visuals_mut().selection.bg_fill = theme.widget_bg_color;
+                    ui.visuals_mut().selection.stroke = egui::Stroke::new(1., theme.logo_color);
+                    for category in Category::ALL {
+                        if ui
+                            .selectable_label(self.category == category, category.label())
+                            .clicked()
+                        {
+                            self.category = category;
+                            self.query.clear();
                         }
-                    });
+                    }
                 });
                 ui.separator();
-
-                if wide {
-                    ui.horizontal_top(|ui| {
-                        let body_height = height - 38.;
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(174., body_height),
-                            egui::Layout::top_down(egui::Align::Min),
-                            |ui| {
-                                ui.set_width(174.);
-                                self.search(ui, theme);
-                                ui.add_space(4.);
-                                for category in Category::ALL {
-                                    if sidebar_item(ui, theme, category, self.category == category)
-                                    {
-                                        self.category = category;
-                                        self.query.clear();
-                                    }
-                                }
-                            },
-                        );
-                        ui.separator();
-                        self.body(ui, state, tx, body_height);
-                    });
-                } else {
-                    self.search(ui, theme);
-                    ui.horizontal(|ui| {
-                        for category in Category::ALL {
-                            if ui
-                                .selectable_label(self.category == category, category.label())
-                                .clicked()
-                            {
-                                self.category = category;
-                                self.query.clear();
-                            }
-                        }
-                    });
-                    ui.separator();
-                    self.body(ui, state, tx, (height - 101.).max(62.));
-                }
-            });
+                self.body(ui, state, tx, (height - 137.).max(58.));
+            }
+        });
         modal.should_close()
     }
 
@@ -391,16 +393,30 @@ fn section(ui: &mut egui::Ui, title: &str) {
 }
 
 fn row(ui: &mut egui::Ui, label: &str, detail: Option<&str>, action: impl FnOnce(&mut egui::Ui)) {
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        action(ui);
-        ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+    let row_height = if detail.is_some() { 43. } else { 31. };
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), row_height),
+        egui::Sense::hover(),
+    );
+    let mut row = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(label)
+            .max_rect(rect)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+    );
+    row.shrink_clip_rect(rect);
+    action(&mut row);
+    if let Some(detail) = detail {
+        row.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
             ui.add(egui::Label::new(label).truncate());
-            if let Some(detail) = detail {
-                ui.add(egui::Label::new(egui::RichText::new(detail).weak()).truncate())
-                    .on_hover_text(detail);
-            }
+            ui.add(egui::Label::new(egui::RichText::new(detail).weak()).truncate())
+                .on_hover_text(detail);
         });
-    });
+    } else {
+        row.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.add(egui::Label::new(label).truncate());
+        });
+    }
 }
 
 #[cfg(test)]
@@ -414,14 +430,32 @@ mod tests {
             let state = GlobalState::default();
             let (tx, _) = flume::unbounded();
             let mut settings = SettingsModule::new();
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
-                ..Default::default()
-            };
-            let mut output = ctx.run_ui(input, |ui| {
-                assert!(!settings.show(ui.ctx(), &state, &tx));
-            });
-            output.textures_delta.clear();
+            let window = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+            for category in Category::ALL {
+                settings.category = category;
+                for _ in 0..2 {
+                    let input = egui::RawInput {
+                        screen_rect: Some(window),
+                        ..Default::default()
+                    };
+                    let mut output = ctx.run_ui(input, |ui| {
+                        assert!(!settings.show(ui.ctx(), &state, &tx));
+                    });
+                    let dialog = output.shapes.iter().find_map(|shape| match &shape.shape {
+                        egui::Shape::Rect(rect)
+                            if rect.fill == state.theme.title_bg_color
+                                && rect.corner_radius.nw == state.theme.panel_radius() =>
+                        {
+                            Some(rect.rect)
+                        }
+                        _ => None,
+                    });
+                    if let Some(rect) = dialog {
+                        assert!(window.shrink(8.).contains_rect(rect));
+                    }
+                    output.textures_delta.clear();
+                }
+            }
         }
     }
 

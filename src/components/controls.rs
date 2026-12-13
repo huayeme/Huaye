@@ -10,18 +10,24 @@ pub fn line(t: &ThemeConfig) -> Stroke {
     Stroke::new(1.0, t.text_color.gamma_multiply(0.10))
 }
 
-pub fn modal_frame(t: &ThemeConfig) -> egui::Frame {
-    egui::Frame::NONE
-        .fill(t.title_bg_color)
-        .stroke(line(t))
-        .inner_margin(egui::Margin::symmetric(14, 12))
-        .corner_radius(t.panel_radius())
-        .shadow(egui::Shadow {
-            offset: [0, 6],
-            blur: 22,
-            spread: 0,
-            color: t.shadow_color,
-        })
+pub fn modal(id: egui::Id, t: &ThemeConfig) -> egui::Modal {
+    let [r, g, b, _] = t.title_bg_color.to_srgba_unmultiplied();
+    egui::Modal::new(id)
+        .area(egui::Modal::default_area(id).fade_in(false))
+        .backdrop_color(Color32::TRANSPARENT)
+        .frame(
+            egui::Frame::NONE
+                .fill(Color32::from_rgb(r, g, b))
+                .stroke(line(t))
+                .inner_margin(egui::Margin::symmetric(14, 12))
+                .corner_radius(t.panel_radius())
+                .shadow(egui::Shadow {
+                    offset: [0, 6],
+                    blur: 22,
+                    spread: 0,
+                    color: t.shadow_color,
+                }),
+        )
 }
 
 pub fn tool(

@@ -213,88 +213,85 @@ impl CommandPanel {
             Dialog::Edit { index: Some(_), .. } => "编辑命令",
             Dialog::Remove { .. } => "删除命令",
         };
-        let modal = egui::Modal::new(egui::Id::unique("command-dialog"))
-            .backdrop_color(egui::Color32::TRANSPARENT)
-            .frame(controls::modal_frame(t))
-            .show(ctx, |ui| {
-                let size = ctx.content_rect().size();
-                ui.set_width((size.x - 64.).clamp(236., 470.));
-                ui.horizontal(|ui| {
-                    ui.heading(
-                        egui::RichText::new(title)
-                            .size(t.heading_font_size as f32)
-                            .strong(),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if controls::tool(ui, t, Icon::Close, "关闭", None).clicked() {
-                            ui.close();
-                        }
-                    });
-                });
-                ui.separator();
-                let button = match &mut dialog {
-                    Dialog::Edit { draft, .. } => {
-                        egui::ScrollArea::vertical()
-                            .id_salt("command-editor")
-                            .max_height((size.y - 143.).clamp(80., 280.))
-                            .min_scrolled_height(0.)
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label("名称");
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut draft.name)
-                                            .char_limit(96)
-                                            .hint_text("命令名称")
-                                            .desired_width(f32::INFINITY),
-                                    );
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.label("格式");
-                                    egui::ComboBox::from_id_salt("command-format")
-                                        .selected_text(format_label(draft.format))
-                                        .icon(controls::chevron)
-                                        .show_ui(ui, |ui| {
-                                            ui.selectable_value(
-                                                &mut draft.format,
-                                                DisplayMode::Ascii,
-                                                "ASCII",
-                                            );
-                                            ui.selectable_value(
-                                                &mut draft.format,
-                                                DisplayMode::Hex,
-                                                "HEX",
-                                            );
-                                        });
-                                });
-                                ui.label("命令内容");
-                                ui.add(
-                                    egui::TextEdit::multiline(&mut draft.content)
-                                        .hint_text(if draft.format == DisplayMode::Hex {
-                                            "例如 01 03 FF"
-                                        } else {
-                                            "输入要发送的内容"
-                                        })
-                                        .desired_width(f32::INFINITY)
-                                        .desired_rows(5),
-                                );
-                            });
-                        "保存"
-                    }
-                    Dialog::Remove { name, .. } => {
-                        ui.label(format!("删除命令「{name}」？"));
-                        "确认删除"
-                    }
-                };
-                ui.separator();
+        let modal = controls::modal(egui::Id::unique("command-dialog"), t).show(ctx, |ui| {
+            let size = ctx.content_rect().size();
+            ui.set_width((size.x - 64.).clamp(236., 470.));
+            ui.horizontal(|ui| {
+                ui.heading(
+                    egui::RichText::new(title)
+                        .size(t.heading_font_size as f32)
+                        .strong(),
+                );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let apply = ui.button(button).clicked();
-                    if ui.button("取消").clicked() {
+                    if controls::tool(ui, t, Icon::Close, "关闭", None).clicked() {
                         ui.close();
                     }
-                    apply
-                })
-                .inner
+                });
             });
+            ui.separator();
+            let button = match &mut dialog {
+                Dialog::Edit { draft, .. } => {
+                    egui::ScrollArea::vertical()
+                        .id_salt("command-editor")
+                        .max_height((size.y - 143.).clamp(80., 280.))
+                        .min_scrolled_height(0.)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("名称");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut draft.name)
+                                        .char_limit(96)
+                                        .hint_text("命令名称")
+                                        .desired_width(f32::INFINITY),
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("格式");
+                                egui::ComboBox::from_id_salt("command-format")
+                                    .selected_text(format_label(draft.format))
+                                    .icon(controls::chevron)
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(
+                                            &mut draft.format,
+                                            DisplayMode::Ascii,
+                                            "ASCII",
+                                        );
+                                        ui.selectable_value(
+                                            &mut draft.format,
+                                            DisplayMode::Hex,
+                                            "HEX",
+                                        );
+                                    });
+                            });
+                            ui.label("命令内容");
+                            ui.add(
+                                egui::TextEdit::multiline(&mut draft.content)
+                                    .hint_text(if draft.format == DisplayMode::Hex {
+                                        "例如 01 03 FF"
+                                    } else {
+                                        "输入要发送的内容"
+                                    })
+                                    .desired_width(f32::INFINITY)
+                                    .desired_rows(5),
+                            );
+                        });
+                    "保存"
+                }
+                Dialog::Remove { name, .. } => {
+                    ui.label(format!("删除命令「{name}」？"));
+                    "确认删除"
+                }
+            };
+            ui.separator();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let apply = ui.button(button).clicked();
+                if ui.button("取消").clicked() {
+                    ui.close();
+                }
+                apply
+            })
+            .inner
+        });
         if modal.inner {
             match self.save_dialog(&dialog) {
                 Ok(()) => {
