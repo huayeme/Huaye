@@ -6,7 +6,7 @@ use eframe::egui;
 use flume::{Receiver, Sender};
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -16,6 +16,7 @@ pub(super) const DISPLAY_QUEUE_CAPACITY: usize = 100;
 
 pub(super) enum BackgroundCommand {
     Send { bytes: Vec<u8>, editor: bool },
+    StartTimed(TimedSend),
 }
 
 pub(super) enum BackgroundEvent {
@@ -31,6 +32,58 @@ pub(super) enum BackgroundEvent {
         tx_bytes: u64,
     },
     EditorDrained,
+    TimedFinished {
+        sent: u64,
+        stopped: bool,
+    },
+}
+
+#[derive(Default)]
+pub(super) struct TimedProgress {
+    pub(super) stop_requested: AtomicBool,
+    pub(super) sent: AtomicU64,
+}
+
+pub(super) struct TimedSend {
+    bytes: Arc<Vec<u8>>,
+    interval: Duration,
+    count: u32,
+    progress: Arc<TimedProgress>,
+    next: Instant,
+}
+
+impl TimedSend {
+    pub(super) fn new(
+        bytes: Vec<u8>,
+        interval: Duration,
+        count: u32,
+        progress: Arc<TimedProgress>,
+    ) -> Self {
+        Self {
+            bytes: Arc::new(bytes),
+            interval,
+            count,
+            progress,
+            next: Instant::now() + interval,
+        }
+    }
+
+    fn outcome(&self) -> Option<BackgroundEvent> {
+        let stopped = self.stop_requested();
+        let sent = self.progress.sent.load(Ordering::Relaxed);
+        (stopped || (self.count != 0 && sent >= u64::from(self.count)))
+            .then_some(BackgroundEvent::TimedFinished { sent, stopped })
+    }
+
+    fn stop_requested(&self) -> bool {
+        self.progress.stop_requested.load(Ordering::Relaxed)
+    }
+
+    fn drained(&mut self) {
+        self.progress.sent.fetch_add(1, Ordering::Relaxed);
+        // Keep one write in flight and leave a full interval after it drains.
+        self.next = Instant::now() + self.interval;
+    }
 }
 
 #[derive(Default)]
@@ -86,14 +139,14 @@ impl EventSender {
     }
 
     pub(super) fn control(&self, event: BackgroundEvent) -> bool {
-        // Open and close occur once each. An editor completion must be consumed
-        // before the UI can queue another editor write. These at most three
-        // controls stay ordered with data and never use a display slot.
+        // The UI consumes each editor or timed completion before starting another
+        // of its kind. Control events stay ordered with data and use no display slot.
         debug_assert!(matches!(
             event,
             BackgroundEvent::Opened(_)
                 | BackgroundEvent::Closed(_)
                 | BackgroundEvent::EditorDrained
+                | BackgroundEvent::TimedFinished { .. }
         ));
         self.update(|queue| queue.events.push_back(event))
     }
@@ -115,8 +168,8 @@ impl EventSender {
                 return;
             }
 
-            // Only an editor completion can split a saturated batch into two
-            // gaps. Once this batch is taken, display slots are available again.
+            // A completion event can split a saturated batch into separate gaps.
+            // Taking this batch frees the display slots again.
             if !matches!(
                 queue.events.back(),
                 Some(BackgroundEvent::DisplayGap { .. })
@@ -275,10 +328,27 @@ impl SerialIo for Box<dyn serialport::SerialPort> {
 }
 
 struct PendingWrite {
-    bytes: Vec<u8>,
+    bytes: Arc<Vec<u8>>,
     offset: usize,
-    editor: bool,
+    drain: Option<DrainTarget>,
     progress: Instant,
+}
+
+impl PendingWrite {
+    fn new(bytes: Arc<Vec<u8>>, drain: Option<DrainTarget>) -> Self {
+        Self {
+            bytes,
+            offset: 0,
+            drain,
+            progress: Instant::now(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DrainTarget {
+    Editor,
+    Timed,
 }
 
 fn record_transfer(
@@ -339,7 +409,8 @@ fn communicate(
     let output_window = (write_chunk * 2) as u32;
     let mut buffer = [0; 1024];
     let mut pending: Option<PendingWrite> = None;
-    let mut awaiting_editor: Option<Instant> = None;
+    let mut awaiting_drain: Option<(DrainTarget, Instant)> = None;
+    let mut timed: Option<TimedSend> = None;
     let mut closing = None;
     let mut cancellation = None;
     loop {
@@ -369,7 +440,7 @@ fn communicate(
         if let Some(closing) = closing {
             match port.output_queued() {
                 Ok(0) => {
-                    if awaiting_editor.is_some() {
+                    if matches!(awaiting_drain, Some((DrainTarget::Editor, _))) {
                         events.control(BackgroundEvent::EditorDrained);
                     }
                     return cancellation;
@@ -389,13 +460,22 @@ fn communicate(
             continue;
         }
 
-        if let Some(accepted_at) = awaiting_editor {
+        if let Some((target, accepted_at)) = awaiting_drain {
             match port.output_queued() {
                 Ok(0) => {
-                    if !events.control(BackgroundEvent::EditorDrained) {
-                        return None;
+                    match target {
+                        DrainTarget::Editor => {
+                            if !events.control(BackgroundEvent::EditorDrained) {
+                                return None;
+                            }
+                        }
+                        DrainTarget::Timed => {
+                            if let Some(plan) = timed.as_mut() {
+                                plan.drained();
+                            }
+                        }
                     }
-                    awaiting_editor = None;
+                    awaiting_drain = None;
                 }
                 Ok(queued) if accepted_at.elapsed() >= OUTPUT_STALL_TIMEOUT => {
                     return Some(format!("发送超时，串口还有 {queued} 字节未排空"));
@@ -411,14 +491,40 @@ fn communicate(
         }
 
         if pending.is_none() {
-            if let Ok(BackgroundCommand::Send { bytes, editor }) = commands.try_recv() {
-                pending = Some(PendingWrite {
-                    bytes,
-                    offset: 0,
-                    editor,
-                    progress: Instant::now(),
-                });
+            if let Some(outcome) = timed.as_ref().and_then(TimedSend::outcome) {
+                timed = None;
+                if !events.control(outcome) {
+                    return None;
+                }
             }
+            match commands.try_recv() {
+                Ok(BackgroundCommand::Send { bytes, editor }) => {
+                    pending = Some(PendingWrite::new(
+                        Arc::new(bytes),
+                        editor.then_some(DrainTarget::Editor),
+                    ));
+                }
+                Ok(BackgroundCommand::StartTimed(plan)) => timed = Some(plan),
+                Err(_) => {
+                    if let Some(plan) = timed
+                        .as_ref()
+                        .filter(|plan| Instant::now() >= plan.next && !plan.stop_requested())
+                    {
+                        pending = Some(PendingWrite::new(
+                            Arc::clone(&plan.bytes),
+                            Some(DrainTarget::Timed),
+                        ));
+                    }
+                }
+            }
+        }
+        if pending
+            .as_ref()
+            .is_some_and(|write| write.drain == Some(DrainTarget::Timed) && write.offset == 0)
+            && timed.as_ref().is_some_and(TimedSend::stop_requested)
+        {
+            pending = None;
+            continue;
         }
         if let Some(write) = pending.as_mut() {
             let queued = match port.output_queued() {
@@ -453,9 +559,7 @@ fn communicate(
                     return None;
                 }
                 if finished {
-                    if write.editor {
-                        awaiting_editor = Some(write.progress);
-                    }
+                    awaiting_drain = write.drain.map(|target| (target, write.progress));
                     pending = None;
                 }
                 continue;

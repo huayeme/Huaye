@@ -19,7 +19,16 @@ use std::time::Duration;
 
 mod serial;
 
-use serial::{BackgroundCommand, BackgroundEvent, EventReceiver, PortSettings, SerialWorker};
+use serial::{
+    BackgroundCommand, BackgroundEvent, EventReceiver, PortSettings, SerialWorker, TimedProgress,
+    TimedSend,
+};
+
+const COMMON_BAUD_RATES: [&str; 13] = [
+    "1200", "2400", "4800", "9600", "19200", "38400", "57600", "115200", "230400", "460800",
+    "921600", "1000000", "2000000",
+];
+const MIN_TIMED_INTERVAL_MS: u32 = 1;
 
 fn send_text_bounds(frame: egui::Rect, radius: u8, line_height: f32) -> egui::Rect {
     // 紧凑时先让出一行文字和光标的高度，再保留上下留白。
@@ -52,6 +61,22 @@ struct SendDraft {
     text: String,
     format: DisplayMode,
     revision: u64,
+}
+
+struct TimedSendControls {
+    interval_ms: u32,
+    count: u32,
+    active: Option<Arc<TimedProgress>>,
+}
+
+impl Default for TimedSendControls {
+    fn default() -> Self {
+        Self {
+            interval_ms: 1000,
+            count: 10,
+            active: None,
+        }
+    }
 }
 
 pub struct Terminal {
@@ -89,6 +114,7 @@ pub struct Terminal {
     draft_revision: u64,
     pending_draft: Option<SendDraft>,
     recoverable_drafts: VecDeque<SendDraft>,
+    timed_send: TimedSendControls,
     paused: bool,
     commands: CommandPanel,
 
@@ -135,6 +161,7 @@ impl Default for Terminal {
             draft_revision: 0,
             pending_draft: None,
             recoverable_drafts: VecDeque::new(),
+            timed_send: TimedSendControls::default(),
             paused: false,
             commands: CommandPanel::default(),
 
@@ -271,6 +298,14 @@ impl Terminal {
                     }
                 }
                 BackgroundEvent::EditorDrained => self.pending_draft = None,
+                BackgroundEvent::TimedFinished { sent, stopped } => {
+                    self.timed_send.active = None;
+                    let outcome = if stopped { "已停止" } else { "已完成" };
+                    let _ = app_tx.try_send(AppEvent::ToastRequest {
+                        text: format!("定时发送{outcome}，共发送 {sent} 次"),
+                        is_error: false,
+                    });
+                }
                 BackgroundEvent::Closed(error) => self.finish_connection(app_tx, error),
             }
         }
@@ -286,6 +321,7 @@ impl Terminal {
             self.rx_dirty = true;
         }
         self.connection = ConnectionState::Closed;
+        self.timed_send.active = None;
         if let Some(draft) = self.pending_draft.take() {
             if self.tx_text.is_empty() && self.draft_revision == draft.revision {
                 self.tx_text = draft.text;
@@ -347,10 +383,39 @@ impl Terminal {
                 return false;
             }
         };
-        match self
-            .bg_tx
-            .try_send(BackgroundCommand::Send { bytes, editor })
-        {
+        self.queue_command(BackgroundCommand::Send { bytes, editor }, app_tx)
+    }
+
+    fn start_timed_send(&mut self, app_tx: &Sender<AppEvent>) -> bool {
+        if !self.is_open() || self.timed_send.active.is_some() {
+            return false;
+        }
+        let bytes = match Self::decode_payload(&self.tx_text, self.tx_display_mode, self.add_crlf) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                Self::error(app_tx, error);
+                return false;
+            }
+        };
+        let interval = Duration::from_millis(u64::from(
+            self.timed_send.interval_ms.max(MIN_TIMED_INTERVAL_MS),
+        ));
+        let progress = Arc::new(TimedProgress::default());
+        let command = BackgroundCommand::StartTimed(TimedSend::new(
+            bytes,
+            interval,
+            self.timed_send.count,
+            Arc::clone(&progress),
+        ));
+        if self.queue_command(command, app_tx) {
+            self.timed_send.active = Some(progress);
+            return true;
+        }
+        false
+    }
+
+    fn queue_command(&self, command: BackgroundCommand, app_tx: &Sender<AppEvent>) -> bool {
+        match self.bg_tx.try_send(command) {
             Ok(()) => true,
             Err(flume::TrySendError::Full(_)) => {
                 Self::error(app_tx, "发送队列已满，请稍后重试");
@@ -552,11 +617,7 @@ impl Terminal {
                 });
             });
             row(ui, "波特率", &mut |ui| {
-                ui.add(
-                    controls::singleline(&mut self.baud_rate_str, font.clone(), None)
-                        .desired_width(edit_w)
-                        .margin(baud_margin),
-                );
+                self.baud_rate(ui, t, font.clone(), edit_w, baud_margin);
             });
             select!(
                 "数据位",
@@ -644,6 +705,62 @@ impl Terminal {
                     ui.label(format!("{bytes} B"))
                 });
             });
+        }
+    }
+
+    fn baud_rate(
+        &mut self,
+        ui: &mut egui::Ui,
+        t: &ThemeConfig,
+        font: egui::FontId,
+        width: f32,
+        margin: egui::Margin,
+    ) {
+        let arrow = egui::IdSalt::new("baud-rate-arrow");
+        let field = controls::singleline(&mut self.baud_rate_str, font, None)
+            .id_salt("baud-rate")
+            .desired_width(width)
+            .margin(margin)
+            .suffix(egui::Atom::custom(arrow, egui::vec2(22., 20.)))
+            .show(ui)
+            .response;
+        if let Some(rect) = field.rect(arrow) {
+            let button = ui.interact(rect, field.id.with("rates"), egui::Sense::click());
+            button.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "常用波特率")
+            });
+            let menu_width = (field.response.rect.width() - 12.).max(88.);
+            let popup = egui::Popup::menu(&button)
+                .anchor(field.response.rect)
+                .gap(4.)
+                .width(menu_width);
+            let open = popup.is_open();
+            controls::chevron(ui, rect, ui.style().interact(&button), open);
+            popup.show(|ui| {
+                ui.set_min_width(menu_width);
+                ui.spacing_mut().interact_size.y = 25.;
+                ui.visuals_mut().selection.bg_fill = t.logo_color.gamma_multiply(0.14);
+                egui::ScrollArea::vertical()
+                    .max_height(260.)
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        for rate in COMMON_BAUD_RATES {
+                            let selected = self.baud_rate_str.trim() == rate;
+                            let item = ui.selectable_label(selected, rate);
+                            if selected && button.clicked() {
+                                item.scroll_to_me(None);
+                            }
+                            if item.clicked() {
+                                self.baud_rate_str = rate.to_owned();
+                                ui.close();
+                            }
+                        }
+                    });
+            });
+            button
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("常用波特率");
         }
     }
 
@@ -938,13 +1055,16 @@ impl Terminal {
         } else {
             0.
         };
-        let mut send_rect = area;
-        send_rect.max.y -= footer_height;
-        send_rect.set_left(area.right() - (w * 0.18).clamp(54., 96.));
-        let input = egui::Rect::from_min_max(
-            area.min,
-            egui::pos2(send_rect.left() - 10., send_rect.bottom()),
+        let gap = (w * 0.025).clamp(4., 8.);
+        let bottom = area.bottom() - footer_height;
+        let timed_rect = egui::Rect::from_min_max(
+            egui::pos2(area.right() - (w * 0.1).clamp(46., 58.), area.top()),
+            egui::pos2(area.right(), bottom),
         );
+        let mut send_rect = timed_rect;
+        send_rect.set_right(timed_rect.left() - gap);
+        send_rect.set_left(send_rect.right() - (w * 0.16).clamp(50., 96.));
+        let input = egui::Rect::from_min_max(area.min, egui::pos2(send_rect.left() - gap, bottom));
         let input_radius = t.control_radius(input.size());
         let mut enter = false;
         let mut focused = false;
@@ -1058,6 +1178,7 @@ impl Terminal {
                 .color(foreground),
         )
         .fill(background)
+        .wrap_mode(egui::TextWrapMode::Extend)
         .corner_radius(t.control_radius(send_rect.size()));
         let response = ui
             .scope_builder(egui::UiBuilder::new().max_rect(send_rect), |ui| {
@@ -1074,6 +1195,7 @@ impl Terminal {
         } else if response.on_hover_text("Ctrl + Enter").clicked() || enter {
             self.send_data(tx);
         }
+        self.timed_send_button(ui, t, timed_rect, tx);
 
         if footer_height > 0. {
             let footer = egui::Rect::from_min_max(
@@ -1109,6 +1231,121 @@ impl Terminal {
                 });
             });
         }
+    }
+
+    fn timed_send_button(
+        &mut self,
+        ui: &mut egui::Ui,
+        t: &ThemeConfig,
+        rect: egui::Rect,
+        tx: &Sender<AppEvent>,
+    ) {
+        let radius = t.control_radius(rect.size());
+        if let Some(progress) = &self.timed_send.active {
+            let sent = progress.sent.load(Ordering::Relaxed);
+            let stopped = progress.stop_requested.load(Ordering::Relaxed);
+            let status = if self.timed_send.count == 0 {
+                format!("已发送 {sent} 次")
+            } else {
+                format!("已发送 {sent}/{} 次", self.timed_send.count)
+            };
+            let button = egui::Button::new(egui::RichText::new("停止").color(t.text_color))
+                .fill(t.btn_close_bg.gamma_multiply(0.18))
+                .wrap_mode(egui::TextWrapMode::Extend)
+                .corner_radius(radius);
+            let response = ui
+                .add_enabled_ui(!stopped && self.is_open(), |ui| ui.put(rect, button))
+                .inner;
+            if response
+                .on_hover_text(format!("{status}。停止后，已开始的这一条会继续发完。"))
+                .on_disabled_hover_text(format!("{status}。正在停止定时发送。"))
+                .clicked()
+            {
+                progress.stop_requested.store(true, Ordering::Relaxed);
+            }
+            return;
+        }
+
+        let button = ui.put(
+            rect,
+            egui::Button::new("定时")
+                .wrap_mode(egui::TextWrapMode::Extend)
+                .corner_radius(radius),
+        );
+        let popup = egui::Popup::from_toggle_button_response(&button)
+            .align(egui::RectAlign::TOP_END)
+            .gap(6.)
+            .width(226.)
+            .frame(
+                egui::Frame::popup(ui.style())
+                    .inner_margin(12)
+                    .corner_radius(t.panel_radius().min(12)),
+            )
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        popup.show(|ui| {
+            ui.set_width(226.);
+            ui.label(
+                egui::RichText::new("定时发送")
+                    .strong()
+                    .size(t.heading_font_size as f32),
+            );
+            ui.label(egui::RichText::new("使用当前发送框的内容和格式。").color(controls::muted(t)));
+            ui.add_space(4.);
+            egui::Grid::new("timed-send-options")
+                .num_columns(2)
+                .spacing([14., 6.])
+                .show(ui, |ui| {
+                    let label = ui.label("发送间隔");
+                    ui.add_sized(
+                        [108., 28.],
+                        egui::DragValue::new(&mut self.timed_send.interval_ms)
+                            .range(MIN_TIMED_INTERVAL_MS..=u32::MAX)
+                            .speed(10.)
+                            .suffix(" ms"),
+                    )
+                    .labelled_by(label.id);
+                    ui.end_row();
+                    let label = ui.label("发送次数");
+                    ui.add_sized(
+                        [108., 28.],
+                        egui::DragValue::new(&mut self.timed_send.count).range(0..=u32::MAX),
+                    )
+                    .labelled_by(label.id);
+                    ui.end_row();
+                });
+            ui.label(
+                egui::RichText::new("先等待一个间隔再发送。次数为 0 时持续发送。")
+                    .color(controls::muted(t)),
+            );
+            ui.add_space(4.);
+            let disabled_reason = if self.is_open() {
+                Self::validate_payload(&self.tx_text, self.tx_display_mode).err()
+            } else {
+                Some("请先打开串口")
+            };
+            let enabled = disabled_reason.is_none();
+            let start_label = egui::RichText::new("开始定时发送").color(if enabled {
+                egui::Color32::WHITE
+            } else {
+                controls::muted(t)
+            });
+            let start_button = egui::Button::new(start_label).fill(if enabled {
+                t.logo_color
+            } else {
+                t.widget_bg_color
+            });
+            let start = ui
+                .add_enabled_ui(enabled, |ui| {
+                    ui.add_sized([ui.available_width(), 30.], start_button)
+                })
+                .inner;
+            if let Some(reason) = disabled_reason {
+                ui.label(egui::RichText::new(reason).color(controls::muted(t)));
+            } else if start.clicked() && self.start_timed_send(tx) {
+                ui.close();
+            }
+        });
+        button.on_hover_text("定时发送");
     }
 
     pub fn show_content(
