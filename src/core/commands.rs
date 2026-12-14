@@ -1,7 +1,9 @@
-use super::{config::DisplayMode, read_portable_file};
+use super::{
+    config::DisplayMode, program_directory, read_portable_file, resolve_portable_path, write_atomic,
+};
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::fs::{File, OpenOptions};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 pub const MAX_COMMANDS: usize = 128;
@@ -25,9 +27,9 @@ pub struct CommandStore {
 
 impl CommandStore {
     pub fn open() -> Result<Self, String> {
-        let path = std::env::current_exe()
+        let path = program_directory()
             .map_err(|err| err.to_string())?
-            .with_file_name(COMMANDS_FILE);
+            .join(COMMANDS_FILE);
         Self::load(path)
     }
 
@@ -64,16 +66,19 @@ impl CommandStore {
         if self.snapshot.as_deref() == Some(&bytes) {
             return Ok(());
         }
-        let pending = self.path.with_extension("json.pending");
-        let mut file = OpenOptions::new()
+        // A stable lock coordinates writers. Each edit writes to a new temporary file.
+        let lock_path = self.path.with_extension("json.lock");
+        let lock_path = resolve_portable_path(&lock_path)
+            .map_err(|err| err.to_string())?
+            .unwrap_or(lock_path);
+        let lock = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(&pending)
+            .open(lock_path)
             .map_err(|err| err.to_string())?;
-        // 同目录的待写文件也用于协调并行保存，提交前再校验读取到的版本。
-        file.try_lock()
+        lock.try_lock()
             .map_err(|err| format!("常用命令正在保存，请重试: {err}"))?;
         if read_existing(&self.path)? != self.snapshot
             || (self.snapshot.is_none()
@@ -82,11 +87,7 @@ impl CommandStore {
         {
             return Err("常用命令已在其他窗口中修改，请重新打开面板后再编辑".to_owned());
         }
-        file.set_len(0)
-            .and_then(|_| file.write_all(&bytes))
-            .and_then(|_| file.sync_all())
-            .and_then(|_| fs::rename(&pending, &self.path))
-            .map_err(|err| format!("常用命令保存失败: {err}"))?;
+        write_atomic(&self.path, &bytes, None).map_err(|err| format!("常用命令保存失败: {err}"))?;
         self.entries = entries;
         self.snapshot = Some(bytes);
         self.legacy_snapshot = None;
@@ -113,6 +114,7 @@ fn read_existing(path: &Path) -> Result<Option<Vec<u8>>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn commands_round_trip_and_conflicting_instances_keep_the_saved_version() {
@@ -130,6 +132,7 @@ mod tests {
         current.save(Vec::new()).unwrap();
         assert!(CommandStore::load(path.clone()).unwrap().entries.is_empty());
         fs::remove_file(&path).unwrap();
+        fs::remove_file(path.with_extension("json.lock")).unwrap();
         fs::remove_dir(path.parent().unwrap()).unwrap();
     }
 
@@ -159,6 +162,7 @@ mod tests {
 
         fs::remove_file(&path).unwrap();
         fs::remove_file(legacy).unwrap();
+        fs::remove_file(path.with_extension("json.lock")).unwrap();
         fs::remove_dir(path.parent().unwrap()).unwrap();
     }
 

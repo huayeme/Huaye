@@ -1183,13 +1183,7 @@ impl Terminal {
                 if !rect.is_positive() {
                     return;
                 }
-                ui.painter().rect(
-                    rect,
-                    t.panel_radius(),
-                    t.title_bg_color.gamma_multiply(t.bg_opacity),
-                    controls::line(t),
-                    egui::StrokeKind::Inside,
-                );
+                controls::card(ui, t, rect);
                 let inner = rect.shrink2(egui::vec2(
                     (rect.width() * 0.07).min(17.),
                     (rect.height() * 0.1).min(14.),

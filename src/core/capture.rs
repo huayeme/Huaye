@@ -8,8 +8,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
-const SEGMENT_AGE: Duration = Duration::from_secs(30 * 60);
 const FREE_RESERVE: u64 = 256 * 1024 * 1024;
 const CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const CHECK_BYTES: u64 = 1024 * 1024;
@@ -75,12 +73,8 @@ impl CaptureSession {
         if !preferences.enabled() {
             return None;
         }
-        let base = preferences.directory_path();
         let port = port.to_owned();
-        let settings = CaptureModes {
-            raw: preferences.raw,
-            readable: preferences.readable,
-        };
+        let preferences = preferences.clone();
         let (sender, records) = flume::bounded(QUEUE_CHUNKS);
         let (complete, completion) = flume::bounded(1);
         let notice = Arc::new(Notice {
@@ -92,7 +86,7 @@ impl CaptureSession {
         if let Err(err) = std::thread::Builder::new()
             .name("serial-capture".to_owned())
             .spawn(move || {
-                capture_worker(&base, &port, settings, records, &worker_notice);
+                capture_worker(&preferences, &port, records, &worker_notice);
                 let _ = complete.try_send(());
             })
         {
@@ -156,31 +150,53 @@ struct CaptureLimits {
     disk_reserve: u64,
 }
 
-impl Default for CaptureLimits {
-    fn default() -> Self {
+impl From<&CapturePreferences> for CaptureLimits {
+    fn from(preferences: &CapturePreferences) -> Self {
         Self {
-            segment_bytes: SEGMENT_BYTES,
-            segment_age: SEGMENT_AGE,
+            segment_bytes: u64::from(preferences.segment_size_mib.max(1)) * 1024 * 1024,
+            segment_age: Duration::from_secs(
+                u64::from(preferences.segment_duration_minutes.max(1)) * 60,
+            ),
             disk_reserve: FREE_RESERVE,
         }
     }
 }
 
+#[cfg(test)]
+impl Default for CaptureLimits {
+    fn default() -> Self {
+        Self::from(&CapturePreferences::default())
+    }
+}
+
 fn capture_worker(
-    base: &Path,
+    preferences: &CapturePreferences,
     port: &str,
-    modes: CaptureModes,
     records: Receiver<CaptureRecord>,
     notice: &Notice,
 ) {
-    let directory = match new_session_dir(base, port) {
+    let directory = match preferences.prepare_directory().and_then(|base| {
+        new_session_dir(&base, port)
+            .map_err(|error| io::Error::new(error.kind(), format!("{}：{error}", base.display())))
+    }) {
         Ok(dir) => dir,
         Err(err) => {
-            notice.error(format_args!("无法创建目录 {}：{err}", base.display()));
+            notice.error(format_args!("无法准备保存目录：{err}"));
             return;
         }
     };
-    let result = run_capture(&directory, modes, &records, notice, &mut available_space);
+    let modes = CaptureModes {
+        raw: preferences.raw,
+        readable: preferences.readable,
+    };
+    let result = run_capture(
+        &directory,
+        modes,
+        preferences.into(),
+        &records,
+        notice,
+        &mut available_space,
+    );
     if let Err(err) = result {
         notice.error(format_args!("{err}，保存目录 {}", directory.display()));
     }
@@ -189,11 +205,12 @@ fn capture_worker(
 fn run_capture(
     directory: &Path,
     modes: CaptureModes,
+    limits: CaptureLimits,
     records: &Receiver<CaptureRecord>,
     notice: &Notice,
     probe: &mut impl FnMut(&Path) -> io::Result<u64>,
 ) -> io::Result<()> {
-    let mut writer = CaptureWriter::new(directory, modes, CaptureLimits::default(), Instant::now());
+    let mut writer = CaptureWriter::new(directory, modes, limits, Instant::now());
     writer.check_space(0, Instant::now(), probe)?;
     let mut maintenance = Instant::now() + CHECK_INTERVAL;
     let result = (|| {
@@ -725,6 +742,7 @@ mod tests {
                 raw: true,
                 readable: false,
             },
+            CaptureLimits::default(),
             &records,
             &session.notice,
             &mut unrestricted,
@@ -759,6 +777,7 @@ mod tests {
                 raw: true,
                 readable: false,
             },
+            CaptureLimits::default(),
             &records,
             &notice,
             &mut unrestricted,

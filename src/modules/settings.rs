@@ -36,9 +36,11 @@ impl Category {
 
 #[derive(Default)]
 pub struct SettingsModule {
-    theme_receiver: Option<flume::Receiver<Result<Option<String>, String>>>,
+    theme_receiver: Option<flume::Receiver<Result<String, String>>>,
+    theme_path: Option<String>,
     category: Category,
     query: String,
+    compact_search: bool,
 }
 
 impl SettingsModule {
@@ -46,17 +48,12 @@ impl SettingsModule {
         Self::default()
     }
 
-    fn choose_theme(&mut self, ctx: &egui::Context) {
+    fn load_theme(&mut self, ctx: &egui::Context, path: std::path::PathBuf) {
         let (tx, rx) = flume::bounded(1);
         self.theme_receiver = Some(rx);
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let path = rfd::FileDialog::new()
-                .add_filter("JSON Theme", &["json"])
-                .set_title("选择 Comet 主题文件")
-                .pick_file();
-            let result = path.map(|file| read_theme_file(&file)).transpose();
-            let _ = tx.send(result);
+            let _ = tx.send(read_theme_file(&path));
             ctx.request_repaint();
         });
     }
@@ -74,18 +71,15 @@ impl SettingsModule {
         let result = result
             .map_err(|err| format!("文件读取失败: {err}"))
             .and_then(|json| {
-                json.map(|json| {
-                    serde_json::from_str::<ThemeConfig>(&json)
-                        .map_err(|err| format!("主题解析失败: {err}"))
-                })
-                .transpose()
+                serde_json::from_str::<ThemeConfig>(&json)
+                    .map_err(|err| format!("主题解析失败: {err}"))
             });
         let (text, is_error) = match result {
-            Ok(Some(theme)) => {
+            Ok(theme) => {
+                self.theme_path = None;
                 let _ = tx.try_send(AppEvent::UpdateTheme(theme));
                 ("主题加载成功".to_owned(), false)
             }
-            Ok(None) => return,
             Err(reason) => (reason, true),
         };
         let _ = tx.try_send(AppEvent::ToastRequest { text, is_error });
@@ -108,75 +102,164 @@ impl SettingsModule {
         tx: &flume::Sender<AppEvent>,
     ) -> bool {
         let theme = &state.theme;
-        let available = ctx.content_rect().size();
-        let width = (available.x - 64.).clamp(216., 700.);
-        let max_body_height = 310. + 8. * (setting_font(theme) - 14.).max(0.);
-        let body_height = (available.y - 112.).clamp(84., max_body_height);
-        let sidebar_width = (width * 0.28).clamp(82., 170.);
-        let modal = controls::modal(egui::Id::unique("settings-modal"), theme).show(ctx, |ui| {
-            ui.set_width(width);
-            ui.spacing_mut().item_spacing = egui::vec2(8., 8.);
-            let font = egui::FontId::proportional(setting_font(theme));
-            let search_height = (ui.fonts_mut(|f| f.row_height(&font)) + 8.).max(34.);
-            let heading_font = egui::FontId::proportional(theme.heading_font_size as f32);
-            let header_height = search_height.max(ui.fonts_mut(|f| f.row_height(&heading_font)));
-            ui.allocate_ui_with_layout(
-                egui::vec2(width, header_height),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    controls::heading(ui, theme, Icon::Settings, "设置");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if controls::tool(ui, theme, Icon::Close, "关闭设置", None).clicked() {
-                            ui.close();
-                        }
-                        let size = egui::vec2((width * 0.43).clamp(104., 202.), search_height);
-                        self.search(ui, theme, size, font);
-                    });
-                },
-            );
-            ui.add_space(2.);
-
-            let (rect, _) =
-                ui.allocate_exact_size(egui::vec2(width, body_height), egui::Sense::hover());
-            let layout = egui::Layout::top_down(egui::Align::Min);
-            let sidebar =
-                egui::Rect::from_min_size(rect.min, egui::vec2(sidebar_width, body_height));
-            ui.painter()
-                .rect_filled(sidebar, theme.panel_radius(), theme.bg_color);
-            let navigation = sidebar.shrink(6.);
-            let mut nav = ui.new_child(
-                egui::UiBuilder::new()
-                    .id_salt("settings-navigation")
-                    .max_rect(navigation)
-                    .layout(layout),
-            );
-            nav.shrink_clip_rect(navigation);
-            nav.spacing_mut().item_spacing.y = 4.;
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                .show(&mut nav, |ui| {
-                    for category in Category::ALL {
-                        let selected = self.category == category && self.query.trim().is_empty();
-                        if sidebar_item(ui, theme, category, selected) {
-                            self.category = category;
-                            self.query.clear();
-                        }
-                    }
-                });
-
-            let content =
-                egui::Rect::from_min_max(egui::pos2(sidebar.right() + 10., rect.top()), rect.max);
-            let mut body = ui.new_child(
-                egui::UiBuilder::new()
-                    .id_salt("settings-body")
-                    .max_rect(content)
-                    .layout(layout),
-            );
-            body.shrink_clip_rect(content);
-            self.body(&mut body, state, tx, body_height);
+        let window = ctx.content_rect().size();
+        let margin_x = (window.x * 0.045).clamp(25., 38.);
+        let margin_y = (window.y * 0.065).clamp(16., 44.);
+        let size = egui::vec2(
+            (window.x - 2. * margin_x).min(768.),
+            (window.y - 2. * margin_y).min(496.),
+        );
+        let mut modal = controls::modal(egui::Id::unique("settings-modal"), theme);
+        modal.frame = modal.frame.map(|frame| {
+            frame.inner_margin(0).fill(
+                theme
+                    .title_bg_color
+                    .lerp_to_gamma(theme.bg_color, 0.36)
+                    .to_opaque(),
+            )
         });
-        modal.should_close()
+        let result = modal.show(ctx, |ui| {
+            let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+            self.show_panes(ui, rect, state, tx)
+        });
+        result.inner || result.should_close()
+    }
+
+    fn show_panes(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: egui::Rect,
+        state: &GlobalState,
+        tx: &flume::Sender<AppEvent>,
+    ) -> bool {
+        let theme = &state.theme;
+        let sidebar_width = (rect.width() * 0.24).clamp(76., 190.);
+        let sidebar = egui::Rect::from_min_size(rect.min, egui::vec2(sidebar_width, rect.height()));
+        let content = egui::Rect::from_min_max(egui::pos2(sidebar.right(), rect.top()), rect.max);
+        let layout = egui::Layout::top_down(egui::Align::Min);
+        let radius = theme.panel_radius();
+        ui.painter().rect_filled(
+            sidebar,
+            egui::CornerRadius {
+                nw: radius,
+                sw: radius,
+                ne: 0,
+                se: 0,
+            },
+            theme
+                .bg_color
+                .lerp_to_gamma(theme.widget_bg_color, 0.55)
+                .to_opaque(),
+        );
+        ui.painter()
+            .vline(sidebar.right(), sidebar.y_range(), controls::line(theme));
+        let navigation = sidebar.shrink2(egui::vec2((sidebar_width * 0.075).clamp(4., 14.), 14.));
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .id_salt("settings-navigation")
+                .max_rect(navigation)
+                .layout(layout),
+            |ui| {
+                ui.shrink_clip_rect(navigation.expand(2.));
+                ui.allocate_ui_with_layout(
+                    egui::vec2(navigation.width(), 34.),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| controls::heading(ui, theme, Icon::Settings, "设置"),
+                );
+                ui.add_space(12.);
+                ui.spacing_mut().item_spacing.y = 4.;
+                egui::ScrollArea::vertical()
+                    .min_scrolled_height(0.)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for category in Category::ALL {
+                            let selected =
+                                self.category == category && self.query.trim().is_empty();
+                            if sidebar_item(ui, theme, category, selected) {
+                                self.category = category;
+                                self.query.clear();
+                                self.compact_search = false;
+                            }
+                        }
+                    });
+            },
+        );
+
+        let body = content.shrink2(egui::vec2((content.width() * 0.048).clamp(10., 26.), 14.));
+        let mut close = false;
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .id_salt("settings-body")
+                .max_rect(body)
+                .layout(layout),
+            |ui| {
+                ui.shrink_clip_rect(body.expand(2.));
+                let width = body.width();
+                let wide = width >= 420.;
+                let mut focus_search = false;
+                let font = egui::FontId::proportional(setting_font(theme));
+                let search_height = (ui.fonts_mut(|f| f.row_height(&font)) + 8.).max(30.);
+                let title = if self.query.trim().is_empty() {
+                    self.category.label()
+                } else {
+                    "搜索结果"
+                };
+                ui.allocate_ui_with_layout(
+                    egui::vec2(width, search_height.max(34.)),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.label(
+                            egui::RichText::new(title)
+                                .strong()
+                                .size(if wide {
+                                    (theme.heading_font_size as f32 + 3.).max(20.)
+                                } else {
+                                    16.
+                                })
+                                .color(theme.text_color),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            close =
+                                controls::tool(ui, theme, Icon::Close, "关闭设置", None).clicked();
+                            if wide {
+                                self.search(
+                                    ui,
+                                    theme,
+                                    egui::vec2((width * 0.38).min(220.), search_height),
+                                    font.clone(),
+                                );
+                            } else {
+                                let searching = self.compact_search || !self.query.is_empty();
+                                if controls::tool(
+                                    ui,
+                                    theme,
+                                    Icon::Search,
+                                    "搜索设置",
+                                    Some(searching),
+                                )
+                                .clicked()
+                                {
+                                    self.compact_search = !searching;
+                                    focus_search = !searching;
+                                    if searching {
+                                        self.query.clear();
+                                    }
+                                }
+                            }
+                        });
+                    },
+                );
+                if !wide && (self.compact_search || !self.query.is_empty()) {
+                    let search = self.search(ui, theme, egui::vec2(width, search_height), font);
+                    if focus_search {
+                        search.request_focus();
+                    }
+                }
+                ui.add_space(12.);
+                self.body(ui, state, tx);
+            },
+        );
+        close
     }
 
     fn search(
@@ -185,7 +268,7 @@ impl SettingsModule {
         theme: &ThemeConfig,
         size: egui::Vec2,
         font: egui::FontId,
-    ) {
+    ) -> egui::Response {
         let radius = theme.control_radius(size);
         let frame = egui::Frame::new()
             .fill(theme.widget_bg_color)
@@ -214,17 +297,13 @@ impl SettingsModule {
                 egui::StrokeKind::Inside,
             );
         }
+        search
     }
 
-    fn body(
-        &mut self,
-        ui: &mut egui::Ui,
-        state: &GlobalState,
-        tx: &flume::Sender<AppEvent>,
-        height: f32,
-    ) {
+    fn body(&mut self, ui: &mut egui::Ui, state: &GlobalState, tx: &flume::Sender<AppEvent>) {
         let theme = &state.theme;
         let query = self.query.trim().to_lowercase();
+        let searching = !query.is_empty();
         let theme_visible = visible(
             &query,
             self.category,
@@ -271,97 +350,127 @@ impl SettingsModule {
                 "保存目录",
                 "磁盘空间",
                 "分段",
+                "分片",
+                "分片大小",
+                "分片时长",
+                "MiB",
+                "分钟",
                 "captures",
             ],
         );
         egui::ScrollArea::vertical()
             .id_salt(("settings-content", self.category, query.is_empty()))
-            .max_height(height)
+            .min_scrolled_height(0.)
+            .max_height(ui.available_height().max(0.))
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let loading = self.theme_receiver.is_some();
                 if theme_visible || drag_visible || reset_visible {
-                    panel(ui, theme, Category::General, None, |ui| {
-                        if theme_visible {
-                            setting_row(
-                                ui,
-                                theme,
-                                "主题",
-                                Some(&theme.name),
-                                action_width(theme),
-                                |ui| {
-                                    let label = if loading {
-                                        "载入中…"
-                                    } else {
-                                        "载入主题…"
-                                    };
-                                    if action_button(ui, theme, label, loading) {
-                                        self.choose_theme(ui.ctx());
-                                    }
-                                },
-                            );
-                        }
-                        if drag_visible {
+                    settings_group(ui, theme, searching, Category::General, None, |ui| {
+                        settings_box(ui, theme, |ui| {
                             if theme_visible {
-                                divider(ui, theme);
+                                setting_row(
+                                    ui,
+                                    theme,
+                                    "主题",
+                                    Some(&theme.name),
+                                    action_width(theme),
+                                    |ui| {
+                                        let label = if loading {
+                                            "载入中…"
+                                        } else if self.theme_path.is_some() {
+                                            "收起导入"
+                                        } else {
+                                            "载入主题…"
+                                        };
+                                        if action_button(ui, theme, label, loading) {
+                                            if self.theme_path.is_some() {
+                                                self.theme_path = None;
+                                            } else {
+                                                self.theme_path = Some(String::new());
+                                            }
+                                        }
+                                    },
+                                );
+                                self.theme_import(ui, theme, tx);
                             }
-                            let mut drag = state.drag_transparent_enabled;
-                            if switch_row(
-                                ui,
-                                theme,
-                                "拖动时全透明",
-                                Some("按住 Alt 暂时隐藏内容。"),
-                                &mut drag,
-                            ) {
-                                let _ = tx.try_send(AppEvent::UpdateDragTransparent(drag));
+                            if drag_visible {
+                                if theme_visible {
+                                    divider(ui, theme);
+                                }
+                                let mut drag = state.drag_transparent_enabled;
+                                if switch_row(
+                                    ui,
+                                    theme,
+                                    "拖动时全透明",
+                                    Some("按住 Alt 暂时隐藏内容。"),
+                                    &mut drag,
+                                ) {
+                                    let _ = tx.try_send(AppEvent::UpdateDragTransparent(drag));
+                                }
                             }
-                        }
-                        if reset_visible {
-                            if theme_visible || drag_visible {
-                                divider(ui, theme);
+                            if reset_visible {
+                                if theme_visible || drag_visible {
+                                    divider(ui, theme);
+                                }
+                                setting_row(
+                                    ui,
+                                    theme,
+                                    "恢复默认设置",
+                                    Some("恢复默认主题与窗口设置。"),
+                                    action_width(theme),
+                                    |ui| {
+                                        if action_button(ui, theme, "恢复默认", loading) {
+                                            Self::restore_defaults(tx);
+                                        }
+                                    },
+                                );
                             }
-                            setting_row(
-                                ui,
-                                theme,
-                                "恢复默认设置",
-                                Some("恢复默认主题与窗口设置。"),
-                                action_width(theme),
-                                |ui| {
-                                    if action_button(ui, theme, "恢复默认", loading) {
-                                        Self::restore_defaults(tx);
-                                    }
-                                },
-                            );
-                        }
+                        });
                     });
                 }
                 if serial_visible {
-                    panel(
+                    settings_group(
                         ui,
                         theme,
+                        searching,
                         Category::Serial,
                         Some("在下次启动时生效。当前会话可在工作台调整。"),
                         |ui| {
                             let mut preferences = state.serial_preferences;
-                            setting_row(ui, theme, "接收格式", None, 116., |ui| {
-                                format_choice(ui, theme, &mut preferences.receive_format);
+                            settings_box(ui, theme, |ui| {
+                                setting_row(ui, theme, "接收格式", None, 116., |ui| {
+                                    format_choice(ui, theme, &mut preferences.receive_format);
+                                });
+                                divider(ui, theme);
+                                setting_row(ui, theme, "发送格式", None, 116., |ui| {
+                                    format_choice(ui, theme, &mut preferences.send_format);
+                                });
+                                divider(ui, theme);
+                                switch_row(
+                                    ui,
+                                    theme,
+                                    "显示时间戳",
+                                    None,
+                                    &mut preferences.show_timestamp,
+                                );
+                                divider(ui, theme);
+                                switch_row(
+                                    ui,
+                                    theme,
+                                    "自动滚动",
+                                    None,
+                                    &mut preferences.auto_scroll,
+                                );
+                                divider(ui, theme);
+                                switch_row(
+                                    ui,
+                                    theme,
+                                    "追加 CRLF",
+                                    None,
+                                    &mut preferences.append_crlf,
+                                );
                             });
-                            divider(ui, theme);
-                            setting_row(ui, theme, "发送格式", None, 116., |ui| {
-                                format_choice(ui, theme, &mut preferences.send_format);
-                            });
-                            divider(ui, theme);
-                            switch_row(
-                                ui,
-                                theme,
-                                "显示时间戳",
-                                None,
-                                &mut preferences.show_timestamp,
-                            );
-                            divider(ui, theme);
-                            switch_row(ui, theme, "自动滚动", None, &mut preferences.auto_scroll);
-                            divider(ui, theme);
-                            switch_row(ui, theme, "追加 CRLF", None, &mut preferences.append_crlf);
                             if preferences != state.serial_preferences {
                                 let _ = tx.try_send(AppEvent::UpdateSerialPreferences(preferences));
                             }
@@ -369,9 +478,10 @@ impl SettingsModule {
                     );
                 }
                 if capture_visible {
-                    panel(
+                    settings_group(
                         ui,
                         theme,
+                        searching,
                         Category::Capture,
                         Some("在下次打开串口时生效。"),
                         |ui| {
@@ -394,33 +504,106 @@ impl SettingsModule {
                 }
             });
     }
+
+    fn theme_import(
+        &mut self,
+        ui: &mut egui::Ui,
+        theme: &ThemeConfig,
+        tx: &flume::Sender<AppEvent>,
+    ) {
+        let Some(path) = &mut self.theme_path else {
+            return;
+        };
+        let dropped = ui.input(|input| {
+            input
+                .raw
+                .dropped_files
+                .first()
+                .map(|file| file.path().to_path_buf())
+        });
+        if let Some(file) = &dropped {
+            *path = file.to_string_lossy().into_owned();
+        }
+        let label = ui.label("主题文件");
+        let input = ui
+            .add(
+                controls::singleline(
+                    path,
+                    egui::FontId::proportional(setting_font(theme)),
+                    Some("输入或拖入 JSON 文件"),
+                )
+                .desired_width(f32::INFINITY),
+            )
+            .labelled_by(label.id);
+        let submit = ui
+            .add_enabled(
+                !path.trim().is_empty() && self.theme_receiver.is_none(),
+                egui::Button::new("应用主题"),
+            )
+            .clicked();
+        let enter = input.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+        if self.theme_receiver.is_none() && (submit || enter || dropped.is_some()) {
+            match dropped.map_or_else(|| crate::core::explicit_path(path), Ok) {
+                Ok(path) => self.load_theme(ui.ctx(), path),
+                Err(error) => {
+                    let _ = tx.try_send(AppEvent::ToastRequest {
+                        text: error.to_string(),
+                        is_error: true,
+                    });
+                }
+            }
+        }
+    }
 }
 
 fn setting_font(theme: &ThemeConfig) -> f32 {
     (theme.body_font_size as f32).clamp(11., 20.)
 }
 
-fn panel(
+fn settings_group(
     ui: &mut egui::Ui,
     theme: &ThemeConfig,
+    searching: bool,
     category: Category,
     description: Option<&str>,
     content: impl FnOnce(&mut egui::Ui),
 ) {
-    egui::Frame::new()
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(8., 6.);
+        if searching {
+            ui.horizontal(|ui| controls::heading(ui, theme, category.icon(), category.label()));
+        }
+        if let Some(text) = description {
+            muted_label(ui, theme, text);
+            ui.add_space(4.);
+        }
+        content(ui);
+        if searching {
+            ui.add_space(14.);
+        }
+    });
+}
+
+fn settings_box(ui: &mut egui::Ui, theme: &ThemeConfig, contents: impl FnOnce(&mut egui::Ui)) {
+    let inset = if ui.available_width() < 260. { 8 } else { 15 };
+    egui::Frame::NONE
+        .fill(theme.title_bg_color.to_opaque())
         .stroke(controls::line(theme))
-        .corner_radius(theme.panel_radius())
-        .inner_margin(egui::Margin::symmetric(12, 10))
+        .corner_radius(theme.panel_radius().min(13))
+        .inner_margin(egui::Margin::symmetric(inset, 8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing = egui::vec2(8., 5.);
-            ui.horizontal(|ui| controls::heading(ui, theme, category.icon(), category.label()));
-            if let Some(text) = description {
-                muted_label(ui, theme, text);
-            }
-            divider(ui, theme);
-            content(ui);
+            contents(ui);
         });
+}
+
+fn section_title(ui: &mut egui::Ui, theme: &ThemeConfig, text: &str) {
+    ui.label(
+        egui::RichText::new(text)
+            .strong()
+            .size(setting_font(theme))
+            .color(theme.text_color),
+    );
 }
 
 fn divider(ui: &mut egui::Ui, theme: &ThemeConfig) {
@@ -442,23 +625,55 @@ fn muted_label(ui: &mut egui::Ui, theme: &ThemeConfig, text: &str) {
 }
 
 fn capture_settings(ui: &mut egui::Ui, theme: &ThemeConfig, preferences: &mut CapturePreferences) {
-    switch_row(
+    section_title(ui, theme, "保存内容");
+    settings_box(ui, theme, |ui| {
+        switch_row(
+            ui,
+            theme,
+            "保存原始收发字节",
+            Some("分别保存发送与接收的 BIN 文件。"),
+            &mut preferences.raw,
+        );
+        divider(ui, theme);
+        switch_row(
+            ui,
+            theme,
+            "保存可读收发日志",
+            Some("保存带时间和方向的 UTF-8 日志。"),
+            &mut preferences.readable,
+        );
+    });
+    ui.add_space(8.);
+    section_title(ui, theme, "分片规则");
+    settings_box(ui, theme, |ui| {
+        limit_row(
+            ui,
+            theme,
+            "分片大小",
+            " MiB",
+            &mut preferences.segment_size_mib,
+        );
+        divider(ui, theme);
+        limit_row(
+            ui,
+            theme,
+            "分片时长",
+            " 分钟",
+            &mut preferences.segment_duration_minutes,
+        );
+    });
+    muted_label(
         ui,
         theme,
-        "保存原始收发字节",
-        Some("分别保存发送与接收的 BIN 文件。"),
-        &mut preferences.raw,
+        "任一文件将超过大小上限，或分片达到时长上限时，开始新分片。",
     );
-    divider(ui, theme);
-    switch_row(
-        ui,
-        theme,
-        "保存可读收发日志",
-        Some("保存带时间和方向的 UTF-8 日志。"),
-        &mut preferences.readable,
+    ui.add_space(8.);
+    let label = ui.label(
+        egui::RichText::new("保存目录")
+            .strong()
+            .size(setting_font(theme))
+            .color(theme.text_color),
     );
-    divider(ui, theme);
-    let label = ui.label(egui::RichText::new("保存目录").size(setting_font(theme)));
     ui.add(
         controls::singleline(
             &mut preferences.directory,
@@ -466,13 +681,67 @@ fn capture_settings(ui: &mut egui::Ui, theme: &ThemeConfig, preferences: &mut Ca
             Some("程序目录下的 captures"),
         )
         .id_salt("capture-directory")
-        .desired_width(f32::INFINITY),
+        .desired_width(f32::INFINITY)
+        .min_size(egui::vec2(0., 34.)),
     )
     .labelled_by(label.id)
     .on_hover_text("可输入或粘贴目录。相对路径从程序目录开始。");
-    muted_label(ui, theme, "相对路径从程序目录开始。");
-    ui.add_space(4.);
-    muted_label(ui, theme, "每次连接单独建档，达到 64 MiB 或 30 分钟时分段。可用空间低于 256 MiB 时停止保存并提示，已有文件保留。");
+    muted_label(ui, theme, "相对路径从程序目录开始，也可以填写绝对路径。");
+    muted_label(
+        ui,
+        theme,
+        "每次连接单独建档。可用空间低于 256 MiB 时停止保存并提示，已有文件保留。",
+    );
+}
+
+fn limit_row(
+    ui: &mut egui::Ui,
+    theme: &ThemeConfig,
+    label: &str,
+    unit: &'static str,
+    value: &mut u32,
+) {
+    let width = (ui.available_width() * 0.56).clamp(84., 126.);
+    setting_row(ui, theme, label, None, width, |ui| {
+        let draft_id = ui.make_persistent_id("capture-limit-draft");
+        let mut draft = ui
+            .data(|data| data.get_temp::<String>(draft_id))
+            .unwrap_or_else(|| value.to_string());
+        let response = ui.add(
+            controls::singleline(
+                &mut draft,
+                egui::FontId::proportional(setting_font(theme)),
+                None,
+            )
+            .id_salt("capture-limit")
+            .desired_width(width)
+            .min_size(egui::vec2(width, 29.))
+            .char_limit(10)
+            .suffix(egui::RichText::new(unit).color(controls::muted(theme))),
+        );
+        let focused = response.has_focus();
+        let parsed = draft.trim().parse::<std::num::NonZeroU32>();
+        if let Ok(number) = parsed {
+            if response.changed() {
+                *value = number.get();
+            }
+        } else if focused {
+            ui.painter().rect_stroke(
+                response.rect,
+                theme.control_radius(response.rect.size()),
+                egui::Stroke::new(1., theme.btn_close_bg),
+                egui::StrokeKind::Inside,
+            );
+        }
+        ui.data_mut(|data| {
+            if focused {
+                data.insert_temp(draft_id, draft);
+            } else {
+                data.remove::<String>(draft_id);
+            }
+        });
+        response.on_hover_text("输入大于或等于 1 的整数");
+    });
 }
 
 fn format_choice(ui: &mut egui::Ui, theme: &ThemeConfig, format: &mut DisplayMode) {
@@ -515,8 +784,22 @@ fn setting_row(
         }
     };
     let width = ui.available_width();
+    let min_label_width = if detail.is_some() {
+        96.
+    } else {
+        ui.painter()
+            .layout_no_wrap(
+                label.to_owned(),
+                egui::FontId::proportional(setting_font(theme)),
+                theme.text_color,
+            )
+            .size()
+            .x
+    };
     ui.push_id(label, |ui| {
-        if control_width > 32. && width - control_width < 96. {
+        if control_width > 32.
+            && width - control_width - ui.spacing().item_spacing.x < min_label_width
+        {
             ui.scope(label_ui);
             action(ui);
         } else {
@@ -590,7 +873,7 @@ fn sidebar_item(
     } else {
         setting_font(theme).min(13.)
     });
-    let height = if wide { 36. } else { 45. };
+    let height = if wide { 40. } else { 45. };
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), height),
         egui::Sense::click(),
@@ -608,8 +891,8 @@ fn sidebar_item(
         ui.painter().rect(
             rect,
             radius,
-            theme.title_bg_color,
-            controls::line(theme),
+            theme.logo_color.gamma_multiply(0.09),
+            egui::Stroke::NONE,
             egui::StrokeKind::Inside,
         );
     }
@@ -691,7 +974,10 @@ mod tests {
             let mut state = GlobalState::default();
             state.theme.body_font_size = font;
             let (tx, _rx) = flume::unbounded();
-            let mut settings = SettingsModule::new();
+            let mut settings = SettingsModule {
+                compact_search: true,
+                ..SettingsModule::new()
+            };
             let window = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
             let mut frame = |events| {
                 let mut input = egui::RawInput {
@@ -891,22 +1177,17 @@ mod tests {
                 settings.category = category;
                 render(&ctx, &mut settings, &state, &tx, window, Vec::new());
                 let output = render(&ctx, &mut settings, &state, &tx, window, Vec::new());
-                let dialog = output
-                    .shapes
-                    .iter()
-                    .find_map(|shape| modal_rect(&shape.shape, &state.theme))
-                    .unwrap();
-                assert!(window.shrink(8.).contains_rect(dialog));
                 let body_label = match category {
                     Category::General => "主题",
                     Category::Serial => "接收格式",
                     Category::Capture => "保存原始收发字节",
                 };
                 let control = text_positions(&output, body_label)[0];
+                assert!(window.contains(control));
                 for tab in Category::ALL {
                     let navigation = text_positions(&output, tab.label())[0];
                     assert!(navigation.x < control.x);
-                    assert!(dialog.contains(navigation));
+                    assert!(window.contains(navigation));
                 }
             }
         }
@@ -963,7 +1244,7 @@ mod tests {
         render(&ctx, &mut settings, &state, &tx, window, Vec::new());
         let output = render(&ctx, &mut settings, &state, &tx, window, Vec::new());
         let pointer = text_positions(&output, "保存原始收发字节")[0];
-        let end_note = "每次连接单独建档，达到 64 MiB 或 30 分钟时分段。可用空间低于 256 MiB 时停止保存并提示，已有文件保留。";
+        let end_note = "每次连接单独建档。可用空间低于 256 MiB 时停止保存并提示，已有文件保留。";
         assert!(text_positions(&output, end_note).is_empty());
         render(
             &ctx,
@@ -1042,19 +1323,6 @@ mod tests {
             .unwrap_or_else(|| panic!("找不到绘制文本 {value}"))
     }
 
-    fn modal_rect(shape: &egui::Shape, theme: &ThemeConfig) -> Option<egui::Rect> {
-        match shape {
-            egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| modal_rect(shape, theme)),
-            egui::Shape::Rect(rect)
-                if rect.fill == theme.title_bg_color
-                    && rect.corner_radius.nw == theme.panel_radius() =>
-            {
-                Some(rect.rect)
-            }
-            _ => None,
-        }
-    }
-
     #[test]
     fn importing_an_existing_theme_still_applies_its_settings() {
         let mut settings = SettingsModule::new();
@@ -1062,9 +1330,7 @@ mod tests {
         let (file_tx, file_rx) = flume::bounded(1);
         settings.theme_receiver = Some(file_rx);
         file_tx
-            .send(Ok(Some(
-                include_str!("../../strawberry_theme.json").to_owned(),
-            )))
+            .send(Ok(include_str!("../../strawberry_theme.json").to_owned()))
             .unwrap();
 
         settings.poll_theme(&app_tx);

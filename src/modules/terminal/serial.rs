@@ -730,6 +730,7 @@ mod tests {
                 raw: true,
                 readable: false,
                 directory: directory.0.to_str().unwrap().to_owned(),
+                ..CapturePreferences::default()
             },
             active: Arc::new(AtomicBool::new(false)),
             app_events,

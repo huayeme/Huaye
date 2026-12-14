@@ -10,6 +10,16 @@ pub fn line(t: &ThemeConfig) -> Stroke {
     Stroke::new(1.0, t.text_color.gamma_multiply(0.10))
 }
 
+pub fn card(ui: &Ui, t: &ThemeConfig, rect: Rect) {
+    ui.painter().rect(
+        rect,
+        t.panel_radius(),
+        t.title_bg_color.gamma_multiply(t.bg_opacity),
+        line(t),
+        StrokeKind::Inside,
+    );
+}
+
 pub fn singleline<'a>(
     text: &'a mut String,
     font: FontId,

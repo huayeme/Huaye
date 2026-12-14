@@ -56,6 +56,7 @@ fn main() -> Result<(), eframe::Error> {
     // 2. 初始化 eframe 应用
     let options = eframe::NativeOptions {
         viewport,
+        persist_window: false,
         ..Default::default()
     };
 

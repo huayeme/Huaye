@@ -13,7 +13,7 @@ Comet 使用 Rust、eframe/egui 和 OpenGL，在 Windows 上启动为桌面串�
 | [`src/modules/terminal_log.rs`](src/modules/terminal_log.rs) | 把原始字节组织成记录和可见行，在 UTF-8、HEX 和原始字节位置之间映射。 |
 | [`src/modules/terminal_filter.rs`](src/modules/terminal_filter.rs) | 按文本、正则或 HEX 搜索及筛选，维护命中定位和高亮。 |
 | [`src/core/capture.rs`](src/core/capture.rs) | 异步写入原始收发字节和可读日志，处理分段、磁盘余量和写入失败。 |
-| [`src/modules/settings.rs`](src/modules/settings.rs)、[`src/app/config_save.rs`](src/app/config_save.rs)、[`src/core/config.rs`](src/core/config.rs) | 编辑全局设置，调度配置保存，读写配置文件。 |
+| [`src/modules/settings.rs`](src/modules/settings.rs)、[`src/app/config_save.rs`](src/app/config_save.rs)、[`src/core/config.rs`](src/core/config.rs) | 在设置弹窗中编辑设置和导入主题，调度配置保存，读写配置文件。 |
 | [`src/modules/command_panel.rs`](src/modules/command_panel.rs)、[`src/core/commands.rs`](src/core/commands.rs) | 编辑、载入和发送常用命令，持久保存命令库。 |
 | [`src/components`](src/components) | 提供三栏布局、主题控件、图标和窗口装饰。 |
 
@@ -32,12 +32,12 @@ Comet 使用 Rust、eframe/egui 和 OpenGL，在 Windows 上启动为桌面串�
 | 文件或目录 | 保存内容 |
 | --- | --- |
 | 程序旁的 `comet_config.json` | 主题、拖动窗口时的透明选项、启动时的收发偏好和自动保存设置。 |
-| 程序旁的 `comet_commands.json` | 常用命令名称、内容和发送格式。 |
+| 程序旁的 `comet_commands.json` | 常用命令名称、内容和发送格式。并发保存由同目录的 `comet_commands.json.lock` 协调。 |
 | `captures/` 或设置中指定的目录 | 按串口连接及分段写入的 `*-rx.bin`、`*-tx.bin` 和 UTF-8 `.log`。 |
 | 程序旁的 `logs/` | 应用运行日志，命名为 `comet_<启动时间>_<进程编号>.log`。启动时清理超过 7 天的 Comet 运行日志，旧版日志保留。 |
 
-配置和命令库各自优先读取新文件，仅在新文件缺失时读取同目录的旧版文件。后续保存写入新文件，旧版文件保留。命令库首次写入还会检查旧版文件是否已被其他窗口改动。
+应用以可执行文件的位置确定数据目录，默认数据写入受该目录约束。目录无法写入时，应用会报告保存失败。配置和命令库各自优先读取新文件，仅在新文件缺失时读取同目录的旧版文件。后续保存写入新文件，旧版文件保留。命令库首次写入还会检查旧版文件是否已被其他窗口改动。
 
 配置修改在 500 毫秒内合并，后台每次写入一份快照。配置先写入同目录的临时文件，再替换正式文件。写失败后保留未保存状态，每隔 5 秒重试，同一次持续失败只提示一次。保存期间的新修改进入下一次快照。退出时先处理队列里剩余的设置消息，再按顺序完成已有写入和最新配置的补写。两次写入的等待共用 2 秒时限，超时会记录警告并结束配置保存流程。
 
-串口自动保存默认关闭。原始文件和可读日志可分别开启，设置在下次打开串口时生效。磁盘写入通过独立的有界队列，分段上限为 64 MiB 或 30 分钟。磁盘剩余空间低于 256 MiB，或遇到目录、写入及队列故障时，停止本次连接的自动保存并提示。已完成的分段保留，未完成文件保留 `.partial` 后缀。具体文件格式和恢复方法见 [README](README.md#自动保存串口收发)。
+串口自动保存默认关闭。每次打开串口时取得保存选项、目录、单文件大小和时长的快照。磁盘写入通过独立的有界队列，默认分片上限为 64 MiB 和 30 分钟，用户可分别调整。磁盘剩余空间低于 256 MiB，或遇到目录、写入及队列故障时，停止本次连接的自动保存并提示。已完成的分段保留，未完成文件保留 `.partial` 后缀。具体文件格式和恢复方法见 [README](README.md#自动保存串口收发)。

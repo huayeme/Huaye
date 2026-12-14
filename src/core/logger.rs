@@ -1,9 +1,7 @@
 use crate::core::events::{AppEvent, GLOBAL_EVENT_TX};
 use flume::Sender;
-use std::env;
 use std::fs;
-use std::path::PathBuf;
-use tracing_subscriber::fmt::writer::MakeWriterExt;
+use std::io;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
 const LOG_PREFIX: &str = "comet_";
@@ -14,35 +12,35 @@ pub fn init(event_tx: Sender<AppEvent>) -> tracing_appender::non_blocking::Worke
     // 尽早初始化全局事件发送器，确保任何阶段 panic 都能发送 FatalError
     let _ = GLOBAL_EVENT_TX.get_or_init(|| event_tx);
 
-    let exe_dir = if let Ok(exe_path) = env::current_exe() {
-        exe_path
-            .parent()
-            .unwrap_or(std::path::Path::new("."))
-            .to_path_buf()
-    } else {
-        env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+    let file = super::portable_subdirectory("logs").and_then(|directory| {
+        let now = chrono::Local::now().format("%Y%m%d_%H%M%S_%3f");
+        let filename = format!("{LOG_PREFIX}{now}_{}.log", std::process::id());
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(directory.join(filename))?;
+        cleanup_old_logs(&directory, 7);
+        Ok(file)
+    });
+    let writer: Box<dyn io::Write + Send> = match file {
+        Ok(file) => Box::new(file),
+        Err(error) => {
+            if let Some(tx) = GLOBAL_EVENT_TX.get() {
+                let _ = tx.try_send(AppEvent::ToastRequest {
+                    text: format!("无法在程序目录写入运行日志：{error}"),
+                    is_error: true,
+                });
+            }
+            Box::new(io::sink())
+        }
     };
-
-    let log_dir = exe_dir.join("logs");
-    if !log_dir.exists() {
-        let _ = fs::create_dir_all(&log_dir);
-    }
-
-    // 只清理 Comet 生成且超过 7 天的运行日志。
-    cleanup_old_logs(&log_dir, 7);
-
-    let now = chrono::Local::now();
-    let pid = std::process::id();
-    let log_filename = format!("{LOG_PREFIX}{}_{pid}.log", now.format("%Y%m%d_%H%M%S"));
-
-    let file_appender = tracing_appender::rolling::never(log_dir, log_filename);
-    let (non_blocking, _guard) = tracing_appender::non_blocking(file_appender);
+    let (non_blocking, _guard) = tracing_appender::non_blocking(writer);
 
     let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
 
     let subscriber = tracing_subscriber::registry().with(env_filter).with(
         tracing_subscriber::fmt::layer()
-            .with_writer(non_blocking.and(std::io::stdout))
+            .with_writer(non_blocking)
             .with_ansi(false)
             .with_thread_ids(true)
             .with_target(true)
@@ -98,6 +96,9 @@ fn cleanup_old_logs(log_dir: &std::path::Path, max_age_days: u64) {
     };
 
     for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            continue;
+        }
         let path = entry.path();
         let name = entry.file_name();
         if !name

@@ -718,7 +718,8 @@ impl eframe::App for MyApp {
                                 base_btn_radius * (1.0 + BTN_HOVER_SCALE * hover_scale);
 
                             let focus_radius = theme.control_radius(btn_rect.size());
-                            let icon = if *btn_type == WindowButton::Commands && self.terminal.commands_open() {
+                            let commands_visible = self.terminal.commands_open();
+                            let icon = if *btn_type == WindowButton::Commands && commands_visible {
                                 Icon::PanelClose
                             } else {
                                 btn_type.icon(is_maximized)
@@ -727,7 +728,7 @@ impl eframe::App for MyApp {
                                 let active = if *btn_type == WindowButton::Settings {
                                     self.settings_open
                                 } else {
-                                    self.terminal.commands_open()
+                                    commands_visible
                                 };
                                 let highlight = if active || response.has_focus() {
                                     1.0
@@ -997,7 +998,6 @@ impl eframe::App for MyApp {
                                 sandbox_ui.disable();
                             }
                             sandbox_ui.set_opacity(ui_alpha_factor);
-
                             self.terminal.show_content(
                                 sandbox_ui,
                                 &self.state,
@@ -1037,7 +1037,7 @@ impl eframe::App for MyApp {
                     ui.painter().rect_filled(
                         absolute_window_rect,
                         actual_corner_radius_u8,
-                        fade_color(egui::Color32::from_black_alpha(57)),
+                        fade_color(egui::Color32::from_rgba_unmultiplied(24, 33, 51, 68)),
                     );
                     if self.settings.show(ctx, &self.state, &self.event_tx) {
                         self.settings_open = false;

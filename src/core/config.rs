@@ -1,10 +1,9 @@
-use super::{read_portable_file, theme::ThemeConfig};
+use super::{explicit_path, portable_subdirectory, program_directory, read_portable_file};
+use super::{resolve_portable_path, theme::ThemeConfig, write_atomic};
 use serde::{Deserialize, Serialize};
-use std::env;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 const CONFIG_FILE: &str = "comet_config.json";
 const LEGACY_CONFIG_FILE: &str = "huaye_config.json";
@@ -38,12 +37,26 @@ impl Default for SerialPreferences {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CapturePreferences {
     pub raw: bool,
     pub readable: bool,
     pub directory: String,
+    pub segment_size_mib: u32,
+    pub segment_duration_minutes: u32,
+}
+
+impl Default for CapturePreferences {
+    fn default() -> Self {
+        Self {
+            raw: false,
+            readable: false,
+            directory: String::new(),
+            segment_size_mib: 64,
+            segment_duration_minutes: 30,
+        }
+    }
 }
 
 impl CapturePreferences {
@@ -51,24 +64,13 @@ impl CapturePreferences {
         self.raw || self.readable
     }
 
-    pub fn directory_path(&self) -> PathBuf {
-        let path = self.directory.trim();
-        let path = path
-            .strip_prefix('"')
-            .and_then(|path| path.strip_suffix('"'))
-            .unwrap_or(path);
-        program_directory().join(if path.is_empty() { "captures" } else { path })
+    pub fn prepare_directory(&self) -> io::Result<PathBuf> {
+        if self.directory.trim().trim_matches('"').trim().is_empty() {
+            portable_subdirectory("captures")
+        } else {
+            explicit_path(&self.directory)
+        }
     }
-}
-
-fn program_directory() -> PathBuf {
-    env::current_exe()
-        .ok()
-        .as_deref()
-        .and_then(Path::parent)
-        .map(Path::to_path_buf)
-        .or_else(|| env::current_dir().ok())
-        .unwrap_or_else(|| PathBuf::from("."))
 }
 
 /// 全局应用配置
@@ -94,16 +96,19 @@ impl Default for AppConfig {
 
 impl AppConfig {
     /// 获取绿色配置文件的路径 (存放在当前 exe 目录下)
-    fn get_config_path() -> PathBuf {
-        program_directory().join(CONFIG_FILE)
+    fn get_config_path() -> io::Result<PathBuf> {
+        Ok(program_directory()?.join(CONFIG_FILE))
     }
 
     /// 启动时加载配置
     pub fn load() -> Self {
-        Self::load_from(&Self::get_config_path()).unwrap_or_else(|error| {
-            tracing::warn!("{error}");
-            Self::default()
-        })
+        Self::get_config_path()
+            .map_err(|error| error.to_string())
+            .and_then(|path| Self::load_from(&path))
+            .unwrap_or_else(|error| {
+                tracing::warn!("{error}");
+                Self::default()
+            })
     }
 
     fn load_from(path: &Path) -> Result<Self, String> {
@@ -125,6 +130,13 @@ impl AppConfig {
 
     fn from_saved_json(content: &str) -> serde_json::Result<Self> {
         let mut config: Self = serde_json::from_str(content)?;
+        let defaults = CapturePreferences::default();
+        if config.capture_preferences.segment_size_mib == 0 {
+            config.capture_preferences.segment_size_mib = defaults.segment_size_mib;
+        }
+        if config.capture_preferences.segment_duration_minutes == 0 {
+            config.capture_preferences.segment_duration_minutes = defaults.segment_duration_minutes;
+        }
         let new_stock_theme = ThemeConfig::default();
         let old_radii = (config.theme.ui_rounding, config.theme.corner_proportion);
 
@@ -145,7 +157,8 @@ impl AppConfig {
 
     /// 保存配置到本地，返回错误信息（如有）
     pub fn save(&self) -> Result<(), String> {
-        self.save_to(&Self::get_config_path())
+        let path = Self::get_config_path().map_err(|error| error.to_string())?;
+        self.save_to(&path)
     }
 
     fn save_to(&self, path: &Path) -> Result<(), String> {
@@ -156,14 +169,10 @@ impl AppConfig {
 }
 
 fn replace_config(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let (target, permissions) = match fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            // Preserve an existing symlink by replacing the resolved file in its
-            // own directory. A dangling link is reported without replacing it.
-            let target = fs::canonicalize(path)?;
-            if metadata.file_type().is_symlink()
-                && fs::canonicalize(path.with_file_name(LEGACY_CONFIG_FILE))
-                    .is_ok_and(|legacy| legacy == target)
+    let (target, permissions) = match resolve_portable_path(path)? {
+        Some(target) => {
+            if fs::canonicalize(path.with_file_name(LEGACY_CONFIG_FILE))
+                .is_ok_and(|legacy| legacy == target)
             {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -180,39 +189,9 @@ fn replace_config(path: &Path, bytes: &[u8]) -> io::Result<()> {
             }
             (target, Some(permissions))
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => (path.to_path_buf(), None),
-        Err(error) => return Err(error),
+        None => (path.to_path_buf(), None),
     };
-    static NEXT_TEMPORARY: AtomicU64 = AtomicU64::new(0);
-    let (temporary, mut file) = loop {
-        let suffix = NEXT_TEMPORARY.fetch_add(1, Ordering::Relaxed);
-        let temporary = target.with_file_name(format!(
-            ".comet-config-{}-{suffix}.pending",
-            std::process::id()
-        ));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
-        {
-            Ok(file) => break (temporary, file),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
-        }
-    };
-    let written = (|| {
-        if let Some(permissions) = permissions {
-            file.set_permissions(permissions)?;
-        }
-        file.write_all(bytes)?;
-        file.sync_all()
-    })();
-    drop(file);
-    let result = written.and_then(|()| fs::rename(&temporary, &target));
-    if result.is_err() {
-        let _ = fs::remove_file(temporary);
-    }
-    result
+    write_atomic(&target, bytes, permissions)
 }
 
 #[cfg(test)]
@@ -271,6 +250,8 @@ mod tests {
             raw: true,
             readable: false,
             directory: "串口归档".to_owned(),
+            segment_size_mib: 128,
+            segment_duration_minutes: 15,
         };
         let json = serde_json::to_string(&AppConfig {
             capture_preferences: preferences.clone(),
@@ -288,19 +269,15 @@ mod tests {
     #[test]
     fn capture_directory_accepts_pasted_absolute_and_portable_relative_paths() {
         let mut preferences = CapturePreferences::default();
-        assert_eq!(
-            preferences.directory_path(),
-            program_directory().join("captures")
-        );
         preferences.directory = "保存记录".into();
         assert_eq!(
-            preferences.directory_path(),
-            program_directory().join("保存记录")
+            preferences.prepare_directory().unwrap(),
+            program_directory().unwrap().join("保存记录")
         );
 
         let absolute = std::env::temp_dir().join("Comet 串口");
         preferences.directory = format!("  \"{}\"  ", absolute.display());
-        assert_eq!(preferences.directory_path(), absolute);
+        assert_eq!(preferences.prepare_directory().unwrap(), absolute);
     }
 
     #[test]
@@ -335,7 +312,7 @@ mod tests {
 
     #[test]
     fn test_get_config_path_format() {
-        let path = AppConfig::get_config_path();
+        let path = AppConfig::get_config_path().unwrap();
         assert_eq!(path.file_name().unwrap(), CONFIG_FILE);
     }
 
@@ -379,6 +356,7 @@ mod tests {
             raw: true,
             readable: true,
             directory: "串口归档".into(),
+            ..CapturePreferences::default()
         };
         config.save_to(&tmp_path).unwrap();
 
