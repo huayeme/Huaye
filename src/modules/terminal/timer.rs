@@ -642,9 +642,11 @@ fn format_label(format: DisplayMode) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::components::three_panel::ThreePanelLayout;
+    use crate::core::state::GlobalState;
     use crate::modules::terminal::{
         serial::{event_channel, BackgroundEvent},
-        sidebar::{panel_rect, Tool},
+        sidebar::Tool,
         ConnectionState,
     };
 
@@ -805,19 +807,19 @@ mod tests {
     }
 
     #[test]
-    fn narrow_sidebar_can_add_an_empty_task_without_sending() {
+    fn docked_sidebar_can_add_an_empty_task_without_sending() {
         let ctx = egui::Context::default();
         crate::setup_custom_fonts(&ctx);
-        ctx.global_style_mut(|style| style.spacing.scroll = controls::scroll_style());
         let (tx, _) = flume::unbounded();
         let (commands, queued) = flume::bounded(1);
-        let t = ThemeConfig::default();
+        let state = GlobalState::default();
+        let mut layout = ThreePanelLayout::default();
         let mut term = Terminal {
             sidebar: Some(Tool::Timer),
             bg_tx: commands,
             ..Terminal::default()
         };
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320., 390.));
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(776., 432.));
         let mut render = |events| {
             let mut frame = ctx.run_ui(
                 egui::RawInput {
@@ -826,9 +828,8 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    let (rect, compact) = panel_rect(ui.available_rect_before_wrap(), t.ui_spacing);
-                    term.show_sidebar(ui, &t, &tx, Tool::Timer, rect, compact);
-                    term.show_timer_dialog(ui.ctx(), &t);
+                    controls::apply_theme(ui, &state.theme);
+                    term.show_content(ui, &state, &tx, &mut layout);
                 },
             );
             frame.textures_delta.clear();

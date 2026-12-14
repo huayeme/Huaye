@@ -181,6 +181,9 @@ impl SettingsModule {
             )
         });
         let result = modal.show(ctx, |ui| {
+            let visuals = ui.visuals_mut();
+            visuals.override_text_color = Some(theme.text_color);
+            visuals.weak_text_color = Some(theme.text_color);
             let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
             self.show_panes(ui, rect, state, tx)
         });
@@ -596,7 +599,7 @@ impl SettingsModule {
                     && !serial_visible
                     && !capture_visible
                 {
-                    muted_label(ui, theme, "未找到匹配的设置");
+                    detail_label(ui, "未找到匹配的设置");
                 }
             });
     }
@@ -616,7 +619,7 @@ fn settings_group(
             ui.horizontal(|ui| controls::heading(ui, theme, category.icon(), category.label()));
         }
         if let Some(text) = description {
-            muted_label(ui, theme, text);
+            detail_label(ui, text);
             ui.add_space(4.);
         }
         content(ui);
@@ -646,8 +649,8 @@ fn divider(ui: &mut egui::Ui, theme: &ThemeConfig) {
         .hline(rect.x_range(), rect.center().y, controls::line(theme));
 }
 
-fn muted_label(ui: &mut egui::Ui, theme: &ThemeConfig, text: &str) {
-    ui.add(egui::Label::new(controls::secondary(theme, text)).wrap());
+fn detail_label(ui: &mut egui::Ui, text: &str) {
+    ui.add(egui::Label::new(egui::RichText::new(text).small()).wrap());
 }
 
 fn capture_settings(
@@ -689,7 +692,7 @@ fn capture_settings(
         } else {
             ui.label(&preferences.directory);
         }
-        muted_label(ui, theme, "相对路径以程序目录为起点。");
+        detail_label(ui, "相对路径以程序目录为起点。");
     });
     let mut browse = false;
     ui.horizontal_wrapped(|ui| {
@@ -726,21 +729,12 @@ fn capture_settings(
     });
     ui.add_space(4.);
     ui.collapsing("保存说明", |ui| {
-        muted_label(
+        detail_label(
             ui,
-            theme,
             "启用任一格式后，每次连接单独建档。BIN 分开保存接收与发送，日志保留时间与方向。",
         );
-        muted_label(
-            ui,
-            theme,
-            "任一文件即将超过上限，或达到分段时长时，开始新一段。",
-        );
-        muted_label(
-            ui,
-            theme,
-            "可用空间低于 256 MiB 时停止保存并提示，已有文件保留。",
-        );
+        detail_label(ui, "任一文件即将超过上限，或达到分段时长时，开始新一段。");
+        detail_label(ui, "可用空间低于 256 MiB 时停止保存并提示，已有文件保留。");
     });
     browse
 }
@@ -773,7 +767,7 @@ fn limit_row(
             controls::singleline(&mut draft, theme, None)
                 .id_salt("capture-limit")
                 .char_limit(10)
-                .suffix(controls::field_label(theme, unit)),
+                .suffix(unit),
         );
         let focused = response.has_focus();
         let parsed = draft.trim().parse::<std::num::NonZeroU32>();
@@ -843,9 +837,9 @@ fn setting_row(
 ) -> egui::Rect {
     let label_ui = |ui: &mut egui::Ui| {
         ui.spacing_mut().item_spacing.y = 2.;
-        ui.add(egui::Label::new(controls::field_label(theme, label)).wrap());
+        ui.add(egui::Label::new(label).wrap());
         if let Some(text) = detail {
-            muted_label(ui, theme, text);
+            detail_label(ui, text);
         }
     };
     let width = ui.available_width();
@@ -1047,6 +1041,61 @@ fn sidebar_item(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_labels_details_and_hints_use_the_theme_text_color() {
+        let ctx = egui::Context::default();
+        crate::setup_custom_fonts(&ctx);
+        let mut state = GlobalState::default();
+        state.theme.text_color = egui::Color32::from_rgb(31, 47, 68);
+        let (tx, _) = flume::unbounded();
+        let mut settings = SettingsModule {
+            default_capture_path: Some(PathBuf::from("Comet/captures")),
+            ..SettingsModule::new()
+        };
+        let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1040., 660.));
+        for (category, labels) in [
+            (
+                Category::General,
+                ["主题", "极简纯白", "按住 Alt 暂时隐藏内容。", "搜索设置"],
+            ),
+            (
+                Category::Serial,
+                [
+                    "接收格式",
+                    "追加 CRLF",
+                    "在下次启动时生效。当前会话可在工作台调整。",
+                    "HEX",
+                ],
+            ),
+            (
+                Category::Capture,
+                [
+                    "原始数据（BIN）",
+                    "下次打开串口时生效",
+                    "Comet/captures",
+                    " MiB",
+                ],
+            ),
+        ] {
+            settings.category = category;
+            render(&ctx, &mut settings, &state, &tx, window, Vec::new());
+            let output = render(&ctx, &mut settings, &state, &tx, window, Vec::new());
+            for label in labels {
+                let text = painted_text(&output, label);
+                for section in &text.galley.job.sections {
+                    let color = text.override_text_color.unwrap_or_else(|| {
+                        if section.format.color == egui::Color32::PLACEHOLDER {
+                            text.fallback_color
+                        } else {
+                            section.format.color
+                        }
+                    });
+                    assert_eq!(color, state.theme.text_color, "{category:?}: {label}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn search_keeps_hint_text_input_and_cursor_on_the_header_centerline() {

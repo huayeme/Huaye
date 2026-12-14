@@ -1,283 +1,332 @@
 use crate::core::events::AppEvent;
-use eframe::egui;
+use eframe::egui::{pos2, vec2, CursorIcon, Rect, Sense, Ui};
+use flume::Sender;
 
-const MIN_CONNECTION_WIDTH: f32 = 228.;
-const MIN_DATA_WIDTH: f32 = 350.;
-
-pub fn minimum_workbench_width(spacing: f32) -> f32 {
-    MIN_CONNECTION_WIDTH + MIN_DATA_WIDTH + spacing
-}
-
-pub struct SplitterLabels {
-    pub a_min: &'static str,
-    pub a_max: &'static str,
-    pub c_min: &'static str,
-    pub c_max: &'static str,
-}
+const MIN_SIDE_WIDTH: f32 = 228.;
+const MIN_DATA_WIDTH: f32 = 280.;
+const DEFAULT_SIDE_RATIO: f32 = 0.25;
 
 pub struct ThreePanelLayout {
-    pub left_ratio: f32,
-    pub bottom_ratio: f32,
-    a_min_toast_shown: bool,
-    a_max_toast_shown: bool,
-    c_min_toast_shown: bool,
-    c_max_toast_shown: bool,
-    labels: SplitterLabels,
+    left: Splitter,
+    right: Splitter,
+    bottom: Splitter,
 }
 
 pub struct PanelRects {
-    pub a: egui::Rect,
-    pub b: egui::Rect,
-    pub c: egui::Rect,
-    pub total: egui::Rect,
-    bc: egui::Rect,
-    safe_spacing: f32,
-    max_a_width: f32,
-    min_a: f32,
-    a_max_allowed: f32,
-    a_width: f32,
-    max_c_height: f32,
-    min_c: f32,
-    c_max_allowed: f32,
-    c_height: f32,
+    pub connection: Rect,
+    pub receive: Rect,
+    pub send: Rect,
+    pub tools: Option<Rect>,
+    total: Rect,
+    left: Split,
+    right: Option<Split>,
+    bottom: Split,
+}
+
+#[derive(Clone, Copy)]
+struct Split {
+    grip: Rect,
+    size: f32,
+    min: f32,
+    max: f32,
+    scale: f32,
+}
+
+#[derive(Clone, Copy, Debug, Hash)]
+enum Side {
+    Left,
+    Right,
+    Bottom,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Limit {
+    Min,
+    Max,
+}
+
+struct Splitter {
+    ratio: f32,
+    limit: Option<Limit>,
+}
+
+impl Splitter {
+    fn new(ratio: f32) -> Self {
+        Self { ratio, limit: None }
+    }
+
+    fn show(&mut self, ui: &Ui, split: Split, side: Side, tx: &Sender<AppEvent>) {
+        let (cursor, name, messages) = match side {
+            Side::Left => (
+                CursorIcon::ResizeHorizontal,
+                "调整左栏宽度",
+                ["左侧栏已达最小宽度", "左侧栏已达最大宽度"],
+            ),
+            Side::Right => (
+                CursorIcon::ResizeHorizontal,
+                "调整右栏宽度",
+                ["右侧栏已达最小宽度", "右侧栏已达最大宽度"],
+            ),
+            Side::Bottom => (
+                CursorIcon::ResizeVertical,
+                "调整发送区高度",
+                ["发送区已达最小高度", "收发记录已达最小高度"],
+            ),
+        };
+        let response = ui
+            .interact(split.grip, ui.scope_id().with(side), Sense::drag())
+            .on_hover_cursor(cursor)
+            .on_hover_text(name);
+        if response.dragged() {
+            ui.ctx().set_cursor_icon(cursor);
+        }
+        let delta = response.drag_delta();
+        let delta = match side {
+            Side::Left => delta.x,
+            Side::Right => -delta.x,
+            Side::Bottom => -delta.y,
+        };
+        if response.drag_stopped() {
+            self.limit = None;
+        }
+        if delta == 0. || split.scale == 0. {
+            return;
+        }
+
+        let target = split.size + delta;
+        let limit = if target <= split.min && delta < 0. {
+            Some(Limit::Min)
+        } else if target >= split.max && delta > 0. {
+            Some(Limit::Max)
+        } else {
+            None
+        };
+        if limit != self.limit {
+            self.limit = limit;
+            if let Some(limit) = limit {
+                let text = messages[usize::from(limit == Limit::Max)];
+                let _ = tx.try_send(AppEvent::ToastRequest {
+                    text: text.to_owned(),
+                    is_error: false,
+                });
+            }
+        }
+        let size = target.clamp(split.min, split.max);
+        if size == split.size {
+            return;
+        }
+        self.ratio = size / split.scale;
+        ui.ctx().request_repaint();
+    }
+}
+
+impl Default for ThreePanelLayout {
+    fn default() -> Self {
+        Self {
+            left: Splitter::new(DEFAULT_SIDE_RATIO),
+            right: Splitter::new(DEFAULT_SIDE_RATIO),
+            bottom: Splitter::new(0.20),
+        }
+    }
 }
 
 impl ThreePanelLayout {
-    pub fn new(left_ratio: f32, bottom_ratio: f32, labels: SplitterLabels) -> Self {
-        Self {
-            left_ratio,
-            bottom_ratio,
-            a_min_toast_shown: false,
-            a_max_toast_shown: false,
-            c_min_toast_shown: false,
-            c_max_toast_shown: false,
-            labels,
-        }
-    }
+    pub fn compute(&self, total: Rect, spacing: f32, show_tools: bool) -> PanelRects {
+        let spacing = spacing
+            .max(8.)
+            .min(total.width() / 4.)
+            .min(total.height() / 3.);
+        let width_scale = total.width() - spacing;
+        let docked_width = width_scale - spacing;
+        let floor_scale = (docked_width / (2. * MIN_SIDE_WIDTH + MIN_DATA_WIDTH)).min(1.);
+        let min_side = MIN_SIDE_WIDTH * floor_scale;
+        let min_data = (MIN_DATA_WIDTH * floor_scale).max(docked_width * 0.30);
+        // 两侧各自可用一半侧栏空间，拖动任意一侧只改变中栏宽度。
+        let max_side = ((docked_width - min_data) / 2.).max(min_side);
+        let side_width = |ratio: f32| (width_scale * ratio).clamp(min_side, max_side);
+        let left_width = side_width(self.left.ratio);
+        let right_width = if show_tools {
+            side_width(self.right.ratio)
+        } else {
+            0.
+        };
+        let column_width = if show_tools {
+            docked_width
+        } else {
+            width_scale
+        };
+        let data_width = (column_width - left_width - right_width).max(0.);
 
-    pub fn compute(&self, total_rect: egui::Rect, spacing: f32) -> PanelRects {
-        let safe_spacing = spacing
-            .min(total_rect.width() / 3.0)
-            .min(total_rect.height() / 3.0);
+        let height_scale = total.height() - spacing;
+        let min_send = (height_scale * 0.20).max(100_f32.min(height_scale * 0.40));
+        let max_send = height_scale * 0.70;
+        let send_height = (height_scale * self.bottom.ratio).clamp(min_send, max_send);
+        let receive_height = height_scale - send_height;
 
-        let max_a_width = (total_rect.width() - safe_spacing).max(0.0);
-        let min_a = (max_a_width * 0.2).max(MIN_CONNECTION_WIDTH.min(max_a_width * 0.41));
-        let min_bc = (max_a_width * 0.3).max(MIN_DATA_WIDTH.min(max_a_width * 0.61));
-        let a_max_allowed = (max_a_width - min_bc).max(min_a);
-        let a_width = (max_a_width * self.left_ratio).clamp(min_a, a_max_allowed);
-
-        let max_c_height = (total_rect.height() - safe_spacing).max(0.0);
-        let mut c_height = max_c_height * self.bottom_ratio;
-        let min_c = (max_c_height * 0.2).max(100.0_f32.min(max_c_height * 0.40));
-        let min_b = max_c_height * 0.3;
-        let c_max_allowed = (max_c_height - min_b).max(min_c);
-        c_height = c_height.clamp(min_c, c_max_allowed);
-
-        if total_rect.height() < c_height + safe_spacing + min_b {
-            c_height = (total_rect.height() - safe_spacing - min_b).max(min_c);
-        }
-        let b_height = (total_rect.height() - c_height - safe_spacing).max(0.0);
-
-        let a = egui::Rect::from_min_size(total_rect.min, egui::vec2(a_width, total_rect.height()));
-        let bc = egui::Rect::from_min_size(
-            egui::pos2(total_rect.min.x + a_width + safe_spacing, total_rect.min.y),
-            egui::vec2(
-                (total_rect.width() - a_width - safe_spacing).max(0.0),
-                total_rect.height(),
-            ),
+        let connection = Rect::from_min_size(total.min, vec2(left_width, total.height()));
+        let receive = Rect::from_min_size(
+            pos2(connection.right() + spacing, total.top()),
+            vec2(data_width, receive_height),
         );
-        let b = egui::Rect::from_min_size(bc.min, egui::vec2(bc.width(), b_height));
-        let c = egui::Rect::from_min_size(
-            egui::pos2(bc.min.x, b.max.y + safe_spacing),
-            egui::vec2(bc.width(), (bc.height() - b_height - safe_spacing).max(0.0)),
+        let send = Rect::from_min_size(
+            pos2(receive.left(), receive.bottom() + spacing),
+            vec2(data_width, send_height),
         );
+        let tools = show_tools.then(|| {
+            Rect::from_min_size(
+                pos2(total.right() - right_width, total.top()),
+                vec2(right_width, total.height()),
+            )
+        });
 
         PanelRects {
-            a,
-            b,
-            c,
-            total: total_rect,
-            bc,
-            safe_spacing,
-            max_a_width,
-            min_a,
-            a_max_allowed,
-            a_width,
-            max_c_height,
-            min_c,
-            c_max_allowed,
-            c_height,
+            connection,
+            receive,
+            send,
+            tools,
+            total,
+            left: Split {
+                grip: Rect::from_min_size(connection.right_top(), vec2(spacing, total.height())),
+                size: left_width,
+                min: min_side,
+                max: max_side,
+                scale: width_scale,
+            },
+            right: tools.map(|tools| Split {
+                grip: Rect::from_min_max(receive.right_top(), tools.left_bottom()),
+                size: right_width,
+                min: min_side,
+                max: max_side,
+                scale: width_scale,
+            }),
+            bottom: Split {
+                grip: Rect::from_min_max(receive.left_bottom(), send.right_top()),
+                size: send_height,
+                min: min_send,
+                max: max_send,
+                scale: height_scale,
+            },
         }
     }
 
-    pub fn handle_a_splitter(
-        &mut self,
-        ui: &mut egui::Ui,
-        rects: &PanelRects,
-        tx: &flume::Sender<AppEvent>,
-    ) {
-        let splitter_rect = egui::Rect::from_min_size(
-            egui::pos2(rects.a.max.x, rects.total.min.y),
-            egui::vec2(rects.safe_spacing, rects.total.height()),
-        );
-        let resp = ui.interact(
-            splitter_rect,
-            ui.scope_id().with("a_splitter"),
-            egui::Sense::drag(),
-        );
-        if resp.hovered() || resp.dragged() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    pub fn handle_splitters(&mut self, ui: &mut Ui, rects: &PanelRects, tx: &Sender<AppEvent>) {
+        self.left.show(ui, rects.left, Side::Left, tx);
+        if let Some(split) = rects.right {
+            self.right.show(ui, split, Side::Right, tx);
         }
-        if resp.dragged() {
-            let delta = resp.drag_delta().x;
-            if rects.max_a_width > 0.0 {
-                let target_width = rects.a_width + delta;
-
-                if target_width <= rects.min_a + 1.0 && delta < 0.0 {
-                    if !self.a_min_toast_shown {
-                        let _ = tx.try_send(AppEvent::ToastRequest {
-                            text: self.labels.a_min.to_string(),
-                            is_error: false,
-                        });
-                        self.a_min_toast_shown = true;
-                    }
-                } else if target_width >= rects.a_max_allowed - 1.0 && delta > 0.0 {
-                    if !self.a_max_toast_shown {
-                        let _ = tx.try_send(AppEvent::ToastRequest {
-                            text: self.labels.a_max.to_string(),
-                            is_error: false,
-                        });
-                        self.a_max_toast_shown = true;
-                    }
-                } else {
-                    if target_width > rects.min_a + 5.0 {
-                        self.a_min_toast_shown = false;
-                    }
-                    if target_width < rects.a_max_allowed - 5.0 {
-                        self.a_max_toast_shown = false;
-                    }
-                }
-
-                let clamped_width = target_width.clamp(rects.min_a, rects.a_max_allowed);
-                self.left_ratio = clamped_width / rects.max_a_width;
-            }
-        }
-    }
-
-    pub fn handle_c_splitter(
-        &mut self,
-        ui: &mut egui::Ui,
-        rects: &PanelRects,
-        tx: &flume::Sender<AppEvent>,
-    ) {
-        let splitter_rect = egui::Rect::from_min_size(
-            egui::pos2(rects.bc.min.x, rects.b.max.y),
-            egui::vec2(rects.bc.width(), rects.safe_spacing),
-        );
-        let resp = ui.interact(
-            splitter_rect,
-            ui.scope_id().with("c_splitter"),
-            egui::Sense::drag(),
-        );
-        if resp.hovered() || resp.dragged() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
-        }
-        if resp.dragged() {
-            let delta = resp.drag_delta().y;
-            if rects.max_c_height > 0.0 {
-                let target_height = rects.c_height - delta;
-
-                if target_height <= rects.min_c + 1.0 && delta > 0.0 {
-                    if !self.c_min_toast_shown {
-                        let _ = tx.try_send(AppEvent::ToastRequest {
-                            text: self.labels.c_min.to_string(),
-                            is_error: false,
-                        });
-                        self.c_min_toast_shown = true;
-                    }
-                } else if target_height >= rects.c_max_allowed - 1.0 && delta < 0.0 {
-                    if !self.c_max_toast_shown {
-                        let _ = tx.try_send(AppEvent::ToastRequest {
-                            text: self.labels.c_max.to_string(),
-                            is_error: false,
-                        });
-                        self.c_max_toast_shown = true;
-                    }
-                } else {
-                    if target_height > rects.min_c + 5.0 {
-                        self.c_min_toast_shown = false;
-                    }
-                    if target_height < rects.c_max_allowed - 5.0 {
-                        self.c_max_toast_shown = false;
-                    }
-                }
-
-                let clamped_height = target_height.clamp(rects.min_c, rects.c_max_allowed);
-                self.bottom_ratio = clamped_height / rects.max_c_height;
-            }
-        }
-    }
-
-    pub fn allocate(&self, ui: &mut egui::Ui, rects: &PanelRects) {
-        ui.allocate_rect(rects.total, egui::Sense::hover());
+        self.bottom.show(ui, rects.bottom, Side::Bottom, tx);
+        ui.allocate_rect(rects.total, Sense::hover());
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eframe::egui;
 
     #[test]
-    fn test_three_panel_layout_new() {
-        let layout = ThreePanelLayout::new(
-            0.25,
-            0.20,
-            SplitterLabels {
-                a_min: "a",
-                a_max: "b",
-                c_min: "c",
-                c_max: "d",
-            },
-        );
-        assert_eq!(layout.left_ratio, 0.25);
-        assert_eq!(layout.bottom_ratio, 0.20);
-        assert!(!layout.a_min_toast_shown);
+    fn tools_fit_beside_the_workbench_at_the_minimum_window_width() {
+        let layout = ThreePanelLayout::default();
+        let screen = Rect::from_min_size(pos2(12., 62.), vec2(776., 432.));
+        let closed = layout.compute(screen, 12., false);
+        let open = layout.compute(screen, 12., true);
+        let tools = open.tools.unwrap();
+        assert!(closed.tools.is_none());
+        assert_eq!(closed.connection, open.connection);
+        assert_eq!(open.receive.bottom() + 12., open.send.top());
+        assert_eq!(open.receive.right() + 12., tools.left());
+        assert_eq!(tools.right(), screen.right());
+        assert!(open.receive.width() >= MIN_DATA_WIDTH);
+        assert_eq!(tools.width(), open.connection.width());
+        assert!(closed.receive.width() > open.receive.width());
+    }
+
+    fn drag_splitter(
+        layout: &mut ThreePanelLayout,
+        screen: Rect,
+        grip: egui::Pos2,
+        moved: egui::Pos2,
+    ) {
+        let ctx = egui::Context::default();
+        let (tx, _) = flume::unbounded();
+        for events in [
+            vec![],
+            vec![
+                egui::Event::PointerMoved(grip),
+                egui::Event::PointerButton {
+                    pos: grip,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            vec![egui::Event::PointerMoved(moved)],
+            vec![egui::Event::PointerButton {
+                pos: moved,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        ] {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let rects = layout.compute(screen, 12., true);
+                    layout.handle_splitters(ui, &rects, &tx);
+                },
+            );
+            output.textures_delta.clear();
+        }
     }
 
     #[test]
-    fn test_compute_rects_positive() {
-        let layout = ThreePanelLayout::new(
-            0.25,
-            0.20,
-            SplitterLabels {
-                a_min: "",
-                a_max: "",
-                c_min: "",
-                c_max: "",
-            },
+    fn dragging_the_right_splitter_only_resizes_the_tools_and_center() {
+        let mut layout = ThreePanelLayout::default();
+        let screen = Rect::from_min_size(pos2(0., 0.), vec2(1000., 560.));
+        let original = layout.compute(screen, 12., true);
+        let grip = original.right.unwrap().grip.center();
+        drag_splitter(&mut layout, screen, grip, grip - vec2(70., 0.));
+        let resized = layout.compute(screen, 12., true);
+        assert_eq!(resized.connection, original.connection);
+        assert_eq!(
+            resized.tools.unwrap().width() - original.tools.unwrap().width(),
+            70.
         );
-        let total = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
-        let rects = layout.compute(total, 10.0);
-        assert!(rects.a.is_positive());
-        assert!(rects.b.is_positive());
-        assert!(rects.c.is_positive());
+        assert_eq!(original.receive.width() - resized.receive.width(), 70.);
+        assert_eq!(original.send.width() - resized.send.width(), 70.);
+        assert!(layout.compute(screen, 12., false).tools.is_none());
+        assert_eq!(layout.compute(screen, 12., true).tools, resized.tools);
     }
 
     #[test]
-    fn test_compute_rects_ratios_clamped() {
-        let layout = ThreePanelLayout::new(
-            0.05,
-            0.05,
-            SplitterLabels {
-                a_min: "",
-                a_max: "",
-                c_min: "",
-                c_max: "",
-            },
-        );
-        let total = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
-        let rects = layout.compute(total, 10.0);
-        // min_a = 0.2 * max_a_width, so a_width should be clamped up
-        assert!(rects.a.width() >= (total.width() - 10.0) * 0.2 - 1.0);
+    fn both_sidebars_reach_the_same_width_limits_independently() {
+        let mut layout = ThreePanelLayout::default();
+        let screen = Rect::from_min_size(pos2(0., 0.), vec2(776., 432.));
+        let original = layout.compute(screen, 12., true);
+        let left_grip = original.left.grip.center();
+        drag_splitter(&mut layout, screen, left_grip, left_grip + vec2(80., 0.));
+        let resized = layout.compute(screen, 12., true);
+        assert_eq!(resized.tools, original.tools);
+        assert_eq!(resized.connection.width(), 236.);
+        let right_grip = resized.right.unwrap().grip.center();
+        drag_splitter(&mut layout, screen, right_grip, right_grip - vec2(80., 0.));
+        let widest = layout.compute(screen, 12., true);
+        assert_eq!(widest.connection.width(), 236.);
+        assert_eq!(widest.tools.unwrap().width(), 236.);
+        assert_eq!(widest.receive.width(), MIN_DATA_WIDTH);
+
+        let left_grip = widest.left.grip.center();
+        drag_splitter(&mut layout, screen, left_grip, left_grip - vec2(80., 0.));
+        let resized = layout.compute(screen, 12., true);
+        assert_eq!(resized.tools, widest.tools);
+        let right_grip = resized.right.unwrap().grip.center();
+        drag_splitter(&mut layout, screen, right_grip, right_grip + vec2(80., 0.));
+        let narrowest = layout.compute(screen, 12., true);
+        assert_eq!(narrowest.connection.width(), MIN_SIDE_WIDTH);
+        assert_eq!(narrowest.tools.unwrap().width(), MIN_SIDE_WIDTH);
     }
 }

@@ -2,7 +2,7 @@ use crate::components::{
     controls,
     decorations::{caption_button_rect, WindowButton},
     icons::Icon,
-    three_panel::{SplitterLabels, ThreePanelLayout},
+    three_panel::ThreePanelLayout,
 };
 use crate::core::config::AppConfig;
 use crate::core::events::AppEvent;
@@ -77,16 +77,7 @@ impl MyApp {
 
         Self {
             terminal,
-            terminal_layout: ThreePanelLayout::new(
-                0.25,
-                0.20,
-                SplitterLabels {
-                    a_min: "控制面板已达最小宽度",
-                    a_max: "数据区域已达最小宽度",
-                    c_min: "发送区已达最小高度",
-                    c_max: "接收区已达最小高度",
-                },
-            ),
+            terminal_layout: ThreePanelLayout::default(),
             settings: SettingsModule::new(),
             settings_open: false,
 

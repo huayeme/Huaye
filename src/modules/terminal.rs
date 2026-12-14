@@ -811,9 +811,11 @@ impl Terminal {
                 if inline_summary {
                     self.filter_summary(ui, t);
                 }
+            } else if w >= 220. {
+                ui.label(controls::title(t, "收发记录"));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if w < 210. {
+                if w < 290. {
                     ui.spacing_mut().item_spacing.x = 3.;
                 }
                 if controls::tool(ui, t, Icon::Trash, "清空收发记录", None).clicked()
@@ -1236,51 +1238,20 @@ impl Terminal {
                 self.sidebar = None;
             }
         }
-        let panel = self
-            .sidebar
-            .map(|tool| (tool, sidebar::panel_rect(available, t.ui_spacing)));
-        let compact = panel.is_some_and(|(_, (_, compact))| compact);
-        let mut workbench = available;
-        let mut action = None;
-        if let Some((tool, (rect, false))) = panel {
-            workbench.max.x = rect.left() - t.ui_spacing;
-            action = self.show_sidebar(ui, t, tx, tool, rect, false);
-        }
-        ui.scope_builder(egui::UiBuilder::new().max_rect(workbench), |ui| {
-            ui.shrink_clip_rect(workbench);
-            if compact || self.dialog_open() {
-                ui.disable();
-            }
-            self.show_workbench(ui, t, tx, layout);
-        });
-        if let Some((tool, (rect, true))) = panel {
-            ui.painter().rect_filled(
-                available,
-                t.panel_radius(),
-                egui::Color32::from_black_alpha(40),
-            );
-            let outside = egui::Rect::from_min_max(available.min, rect.left_bottom());
-            if !dialog_open
-                && ui
-                    .interact(
-                        outside,
-                        ui.scope_id().with("dismiss-sidebar"),
-                        egui::Sense::click(),
-                    )
-                    .clicked()
-            {
-                self.sidebar = None;
-            }
-            action = self.show_sidebar(ui, t, tx, tool, rect, true);
-        }
+        let action = ui
+            .scope_builder(egui::UiBuilder::new().max_rect(available), |ui| {
+                ui.shrink_clip_rect(available);
+                if dialog_open {
+                    ui.disable();
+                }
+                self.show_workbench(ui, t, tx, layout)
+            })
+            .inner;
         match action {
             Some(CommandAction::Fill(command)) => {
                 self.tx_text = command.content;
                 self.tx_display_mode = command.format;
                 self.note_draft_edit();
-                if compact {
-                    self.sidebar = None;
-                }
                 let _ = tx.try_send(AppEvent::ToastRequest {
                     text: "已填入发送框".to_owned(),
                     is_error: false,
@@ -1314,8 +1285,12 @@ impl Terminal {
         t: &ThemeConfig,
         tx: &Sender<AppEvent>,
         layout: &mut ThreePanelLayout,
-    ) {
-        let rects = layout.compute(ui.available_rect_before_wrap(), t.ui_spacing);
+    ) -> Option<CommandAction> {
+        let rects = layout.compute(
+            ui.available_rect_before_wrap(),
+            t.ui_spacing,
+            self.sidebar.is_some(),
+        );
         let panel =
             |ui: &mut egui::Ui, rect: egui::Rect, id: &str, body: &mut dyn FnMut(&mut egui::Ui)| {
                 if !rect.is_positive() {
@@ -1331,7 +1306,7 @@ impl Terminal {
                     body(ui);
                 });
             };
-        panel(ui, rects.a, "connection", &mut |ui| {
+        panel(ui, rects.connection, "connection", &mut |ui| {
             ui.horizontal(|ui| controls::heading(ui, t, Icon::Sliders, "串口设置"));
             ui.add_space(6.);
             ui.separator();
@@ -1342,11 +1317,16 @@ impl Terminal {
                 .auto_shrink([false, false])
                 .show(ui, |ui| self.config(ui, t, tx));
         });
-        layout.handle_a_splitter(ui, &rects, tx);
-        panel(ui, rects.b, "receive", &mut |ui| self.receive(ui, t, tx));
-        layout.handle_c_splitter(ui, &rects, tx);
-        panel(ui, rects.c, "send", &mut |ui| self.send(ui, t, tx));
-        layout.allocate(ui, &rects);
+        panel(ui, rects.receive, "receive", &mut |ui| {
+            self.receive(ui, t, tx)
+        });
+        panel(ui, rects.send, "send", &mut |ui| self.send(ui, t, tx));
+        let action = self
+            .sidebar
+            .zip(rects.tools)
+            .and_then(|(tool, rect)| self.show_sidebar(ui, t, tx, tool, rect));
+        layout.handle_splitters(ui, &rects, tx);
+        action
     }
 }
 
@@ -1355,23 +1335,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn minimum_window_and_docked_workspace_keep_the_main_controls_visible() {
-        use crate::components::three_panel::{minimum_workbench_width, SplitterLabels};
+    fn minimum_window_keeps_the_main_controls_visible_with_and_without_the_sidebar() {
         use crate::core::theme::{MIN_VISUAL_HEIGHT, MIN_VISUAL_WIDTH};
 
         let theme = ThemeConfig::default();
         let height =
             MIN_VISUAL_HEIGHT - theme.title_bar_height as f32 - 42. - 3. * theme.ui_spacing;
-        for width in [
-            MIN_VISUAL_WIDTH - 2. * theme.ui_spacing,
-            minimum_workbench_width(theme.ui_spacing),
-        ] {
+        let width = MIN_VISUAL_WIDTH - 2. * theme.ui_spacing;
+        for show_tools in [false, true] {
             let ctx = egui::Context::default();
             crate::setup_custom_fonts(&ctx);
             let (tx, _) = flume::unbounded();
             let mut terminal = Terminal {
                 selected_port: "COM7".to_owned(),
                 rx_display_mode: DisplayMode::Hex,
+                sidebar: show_tools.then_some(Tool::Filter),
                 ..Default::default()
             };
             terminal.rx_buffer.push(Packet::data(
@@ -1381,16 +1359,7 @@ mod tests {
             ));
             terminal.rx_dirty = true;
             terminal.refresh_rx_display();
-            let mut layout = ThreePanelLayout::new(
-                0.25,
-                0.2,
-                SplitterLabels {
-                    a_min: "",
-                    a_max: "",
-                    c_min: "",
-                    c_max: "",
-                },
-            );
+            let mut layout = ThreePanelLayout::default();
             let mut render = || {
                 let mut output = ctx.run_ui(
                     egui::RawInput {
@@ -1402,7 +1371,7 @@ mod tests {
                     },
                     |ui| {
                         controls::apply_theme(ui, &theme);
-                        terminal.show_workbench(ui, &theme, &tx, &mut layout);
+                        let _ = terminal.show_workbench(ui, &theme, &tx, &mut layout);
                     },
                 );
                 output.textures_delta.clear();
@@ -1410,7 +1379,7 @@ mod tests {
             };
             render();
             let output = render();
-            for label in [
+            let mut labels = vec![
                 "COM7",
                 "115200",
                 "打开串口",
@@ -1418,14 +1387,18 @@ mod tests {
                 "AF 02 BE",
                 "数据发送",
                 "发送",
-            ] {
+            ];
+            if show_tools {
+                labels.push("搜索与筛选");
+            }
+            for label in labels {
                 assert!(
                     output.shapes.iter().any(|shape| matches!(
                         &shape.shape,
                         egui::Shape::Text(text) if text.galley.job.text == label
                             && shape.clip_rect.contains_rect(text.visual_bounding_rect())
                     )),
-                    "workbench width {width}: {label}",
+                    "tools visible {show_tools}: {label}",
                 );
             }
         }

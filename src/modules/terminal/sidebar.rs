@@ -1,7 +1,7 @@
 use super::{CommandAction, Terminal};
-use crate::components::{controls, icons::Icon, three_panel::minimum_workbench_width};
+use crate::components::{controls, icons::Icon};
 use crate::core::{events::AppEvent, theme::ThemeConfig};
-use eframe::egui::{self, pos2, vec2, Align, Color32, Rect, Stroke, Ui};
+use eframe::egui::{self, pos2, vec2, Align, Rect, Stroke, Ui};
 use flume::Sender;
 
 const TITLE_LABELED_PITCH: f32 = 70.;
@@ -24,15 +24,6 @@ impl Tool {
             Self::Timer => (Icon::Clock, "定时", "定时发送"),
         }
     }
-}
-
-pub(super) fn panel_rect(area: Rect, spacing: f32) -> (Rect, bool) {
-    let width = (area.width() * 0.26).clamp(272., 330.).min(area.width());
-    let rect = Rect::from_min_max(pos2(area.right() - width, area.top()), area.max);
-    (
-        rect,
-        area.width() - width - spacing < minimum_workbench_width(spacing),
-    )
 }
 
 fn title_tool_layout(area: Rect) -> (bool, [Rect; TITLE_TOOL_COUNT]) {
@@ -192,15 +183,9 @@ impl Terminal {
         tx: &Sender<AppEvent>,
         tool: Tool,
         rect: Rect,
-        compact: bool,
     ) -> Option<CommandAction> {
-        if compact {
-            let [r, g, b, _] = t.title_bg_color.to_srgba_unmultiplied();
-            ui.painter()
-                .rect_filled(rect, t.panel_radius(), Color32::from_rgb(r, g, b));
-        }
         controls::card(ui, t, rect);
-        let inner = rect.shrink2(vec2(17., 14.));
+        let inner = rect.shrink2(vec2((rect.width() * 0.055).min(17.), 14.));
         if !inner.is_positive() {
             return None;
         }
@@ -328,22 +313,13 @@ mod tests {
     }
 
     #[test]
-    fn compact_backdrop_dismisses_without_triggering_underlying_controls() {
-        use crate::components::three_panel::{SplitterLabels, ThreePanelLayout};
+    fn working_in_the_left_panel_keeps_the_sidebar_open() {
+        use crate::components::three_panel::ThreePanelLayout;
         use crate::core::state::GlobalState;
         let ctx = egui::Context::default();
         crate::setup_custom_fonts(&ctx);
         let (tx, _events) = flume::unbounded();
-        let mut layout = ThreePanelLayout::new(
-            0.25,
-            0.2,
-            SplitterLabels {
-                a_min: "",
-                a_max: "",
-                c_min: "",
-                c_max: "",
-            },
-        );
+        let mut layout = ThreePanelLayout::default();
         let state = GlobalState::default();
         let mut term = Terminal {
             sidebar: Some(Tool::Timer),
@@ -385,23 +361,8 @@ mod tests {
         };
         render(vec![egui::Event::PointerMoved(pos), pointer(true)]);
         render(vec![pointer(false)]);
-        assert_eq!(term.sidebar, None);
-        assert!(term.is_open());
-        assert!(!term.close_requested.load(Ordering::Relaxed));
-    }
-
-    #[test]
-    fn sidebar_docks_only_when_the_workbench_has_room() {
-        for width in [776., 873., 874., 960., 1256., 1920.] {
-            let area = Rect::from_min_size(pos2(12., 62.), vec2(width, 420.));
-            let (panel, overlay) = panel_rect(area, 12.);
-            assert!(area.contains_rect(panel));
-            assert_eq!(panel.right(), area.right());
-            assert_eq!(panel.height(), area.height());
-            assert_eq!(overlay, width < 874.);
-            if !overlay {
-                assert!(panel.left() - area.left() - 12. >= minimum_workbench_width(12.));
-            }
-        }
+        assert_eq!(term.sidebar, Some(Tool::Timer));
+        assert!(term.is_closing());
+        assert!(term.close_requested.load(Ordering::Relaxed));
     }
 }

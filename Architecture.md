@@ -9,7 +9,7 @@ Comet 使用 Rust、eframe/egui 和 OpenGL，在 Windows 上启动为桌面串�
 | [`src/main.rs`](src/main.rs) | 初始化日志、全局事件通道、字体和 eframe 窗口。 |
 | [`src/app.rs`](src/app.rs) | 管理窗口、三栏布局、全局设置、提示和状态栏。在 `logic` 中消费后台事件。 |
 | [`src/modules/terminal.rs`](src/modules/terminal.rs) | 管理工作台界面、连接状态、发送草稿、显示缓冲和收发计数。 |
-| [`src/modules/terminal/sidebar.rs`](src/modules/terminal/sidebar.rs) | 绘制四个标题栏工具入口和共用侧栏。宽窗口并排显示，窄窗口覆盖工作区。 |
+| [`src/modules/terminal/sidebar.rs`](src/modules/terminal/sidebar.rs) | 绘制四个标题栏工具入口以及与收发区并排的右侧栏。 |
 | [`src/modules/terminal/timer.rs`](src/modules/terminal/timer.rs) | 管理会话内的定时任务配置、编辑器、进度和启停操作。 |
 | [`src/modules/terminal/serial.rs`](src/modules/terminal/serial.rs) | 打开串口，处理分片发送、接收、定时调度、关闭和后台事件。 |
 | [`src/modules/terminal_log.rs`](src/modules/terminal_log.rs) | 把原始字节组织成记录和可见行，在 UTF-8、HEX 和原始字节位置之间映射。 |

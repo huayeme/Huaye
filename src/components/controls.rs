@@ -381,7 +381,7 @@ pub fn segments(
         let color = if active || resp.hovered() || resp.has_focus() {
             t.logo_color
         } else {
-            muted(t)
+            ui.visuals().weak_text_color()
         };
         centered_label(
             ui.painter(),
