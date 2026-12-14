@@ -167,8 +167,10 @@ mod tests {
     }
 
     fn command_test_path(test: &str) -> PathBuf {
-        let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target/command-tests")
+        let directory = crate::core::program_directory()
+            .unwrap()
+            .join("test-data")
+            .join("commands")
             .join(format!("{test}-{}", std::process::id()));
         fs::create_dir_all(&directory).unwrap();
         directory.join(COMMANDS_FILE)

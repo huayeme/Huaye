@@ -569,7 +569,10 @@ mod tests {
 
     impl TestDirectory {
         fn new() -> Self {
-            let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/capture-tests");
+            let base = crate::core::program_directory()
+                .unwrap()
+                .join("test-data")
+                .join("captures");
             Self(new_session_dir(&base, "TEST").unwrap())
         }
     }

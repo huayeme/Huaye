@@ -5,6 +5,10 @@ use crate::core::state::GlobalState;
 use crate::core::theme::ThemeConfig;
 use eframe::egui::{self, AtomExt as _};
 use std::io::Read;
+use std::path::{Path, PathBuf};
+
+mod picker;
+use picker::Picker;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 enum Category {
@@ -36,11 +40,22 @@ impl Category {
 
 #[derive(Default)]
 pub struct SettingsModule {
-    theme_receiver: Option<flume::Receiver<Result<String, String>>>,
-    theme_path: Option<String>,
+    pending: Option<PendingSelection>,
+    owner: Option<isize>,
+    default_capture_path: Option<PathBuf>,
     category: Category,
     query: String,
     compact_search: bool,
+}
+
+enum Selection {
+    Theme(ThemeConfig),
+    Directory(String),
+}
+
+struct PendingSelection {
+    kind: Picker,
+    receiver: flume::Receiver<Result<Option<Selection>, String>>,
 }
 
 impl SettingsModule {
@@ -48,38 +63,72 @@ impl SettingsModule {
         Self::default()
     }
 
-    fn load_theme(&mut self, ctx: &egui::Context, path: std::path::PathBuf) {
+    pub fn set_window(&mut self, frame: &eframe::Frame) {
+        self.owner = picker::owner(frame);
+    }
+
+    pub fn close(&mut self) {
+        self.pending = None;
+    }
+
+    fn start_selection(
+        &mut self,
+        ctx: &egui::Context,
+        kind: Picker,
+        task: impl FnOnce() -> Result<Option<Selection>, String> + Send + 'static,
+    ) {
+        if self.pending.is_some() {
+            return;
+        }
         let (tx, rx) = flume::bounded(1);
-        self.theme_receiver = Some(rx);
+        self.pending = Some(PendingSelection { kind, receiver: rx });
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(read_theme_file(&path));
+            let _ = tx.send(task());
             ctx.request_repaint();
         });
     }
 
-    pub fn poll_theme(&mut self, tx: &flume::Sender<AppEvent>) {
-        let Some(receiver) = &self.theme_receiver else {
+    fn browse(&mut self, ctx: &egui::Context, kind: Picker, folder: Option<PathBuf>) {
+        let owner = self.owner;
+        self.start_selection(ctx, kind, move || {
+            picker::choose(kind, owner, folder.as_deref())?
+                .map(|path| match kind {
+                    Picker::Theme => parse_theme_file(&path).map(Selection::Theme),
+                    Picker::Directory => path
+                        .into_os_string()
+                        .into_string()
+                        .map(Selection::Directory)
+                        .map_err(|_| "目录名称含有无法保存的字符".to_owned()),
+                })
+                .transpose()
+        });
+    }
+
+    pub fn poll_selection(&mut self, state: &GlobalState, tx: &flume::Sender<AppEvent>) {
+        let Some(pending) = &self.pending else {
             return;
         };
-        let result = match receiver.try_recv() {
+        let result = match pending.receiver.try_recv() {
             Ok(result) => result,
             Err(flume::TryRecvError::Empty) => return,
-            Err(flume::TryRecvError::Disconnected) => Err("主题加载已中断".to_owned()),
+            Err(flume::TryRecvError::Disconnected) => Err("文件选择已中断".to_owned()),
         };
-        self.theme_receiver = None;
-        let result = result
-            .map_err(|err| format!("文件读取失败: {err}"))
-            .and_then(|json| {
-                serde_json::from_str::<ThemeConfig>(&json)
-                    .map_err(|err| format!("主题解析失败: {err}"))
-            });
+        self.pending = None;
         let (text, is_error) = match result {
-            Ok(theme) => {
-                self.theme_path = None;
+            Ok(Some(Selection::Theme(theme))) => {
                 let _ = tx.try_send(AppEvent::UpdateTheme(theme));
-                ("主题加载成功".to_owned(), false)
+                ("已应用主题".to_owned(), false)
             }
+            Ok(Some(Selection::Directory(directory))) => {
+                let mut preferences = state.capture_preferences.clone();
+                if preferences.directory != directory {
+                    preferences.directory = directory;
+                    let _ = tx.try_send(AppEvent::UpdateCapturePreferences(preferences));
+                }
+                return;
+            }
+            Ok(None) => return,
             Err(reason) => (reason, true),
         };
         let _ = tx.try_send(AppEvent::ToastRequest { text, is_error });
@@ -102,6 +151,19 @@ impl SettingsModule {
         tx: &flume::Sender<AppEvent>,
     ) -> bool {
         let theme = &state.theme;
+        if self.pending.is_none() {
+            if let Some(path) = ctx.input(|input| {
+                input
+                    .raw
+                    .dropped_files
+                    .first()
+                    .map(|file| file.path().to_path_buf())
+            }) {
+                self.start_selection(ctx, Picker::Theme, move || {
+                    parse_theme_file(&path).map(|theme| Some(Selection::Theme(theme)))
+                });
+            }
+        }
         let window = ctx.content_rect().size();
         let margin_x = (window.x * 0.045).clamp(25., 38.);
         let margin_y = (window.y * 0.065).clamp(16., 44.);
@@ -122,7 +184,11 @@ impl SettingsModule {
             let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
             self.show_panes(ui, rect, state, tx)
         });
-        result.inner || result.should_close()
+        let close = result.inner || result.should_close();
+        if close {
+            self.close();
+        }
+        close
     }
 
     fn show_panes(
@@ -137,6 +203,8 @@ impl SettingsModule {
         let sidebar = egui::Rect::from_min_size(rect.min, egui::vec2(sidebar_width, rect.height()));
         let content = egui::Rect::from_min_max(egui::pos2(sidebar.right(), rect.top()), rect.max);
         let layout = egui::Layout::top_down(egui::Align::Min);
+        let search_height = controls::field_height(ui, theme);
+        let header_height = search_height.max(36.);
         let radius = theme.panel_radius();
         ui.painter().rect_filled(
             sidebar,
@@ -162,13 +230,13 @@ impl SettingsModule {
             |ui| {
                 ui.shrink_clip_rect(navigation.expand(2.));
                 ui.allocate_ui_with_layout(
-                    egui::vec2(navigation.width(), 34.),
+                    egui::vec2(navigation.width(), header_height),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| controls::heading(ui, theme, Icon::Settings, "设置"),
                 );
                 ui.add_space(12.);
                 ui.spacing_mut().item_spacing.y = 4.;
-                egui::ScrollArea::vertical()
+                controls::scroll_area(egui::ScrollArea::vertical())
                     .min_scrolled_height(0.)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -197,60 +265,81 @@ impl SettingsModule {
                 let width = body.width();
                 let wide = width >= 420.;
                 let mut focus_search = false;
-                let font = egui::FontId::proportional(setting_font(theme));
-                let search_height = (ui.fonts_mut(|f| f.row_height(&font)) + 8.).max(30.);
                 let title = if self.query.trim().is_empty() {
                     self.category.label()
                 } else {
                     "搜索结果"
                 };
-                ui.allocate_ui_with_layout(
-                    egui::vec2(width, search_height.max(34.)),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        ui.label(
-                            egui::RichText::new(title)
-                                .strong()
-                                .size(if wide {
-                                    (theme.heading_font_size as f32 + 3.).max(20.)
-                                } else {
-                                    16.
-                                })
-                                .color(theme.text_color),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            close =
-                                controls::tool(ui, theme, Icon::Close, "关闭设置", None).clicked();
-                            if wide {
-                                self.search(
-                                    ui,
-                                    theme,
-                                    egui::vec2((width * 0.38).min(220.), search_height),
-                                    font.clone(),
-                                );
-                            } else {
-                                let searching = self.compact_search || !self.query.is_empty();
-                                if controls::tool(
-                                    ui,
-                                    theme,
-                                    Icon::Search,
-                                    "搜索设置",
-                                    Some(searching),
-                                )
-                                .clicked()
-                                {
-                                    self.compact_search = !searching;
-                                    focus_search = !searching;
-                                    if searching {
-                                        self.query.clear();
-                                    }
-                                }
-                            }
-                        });
-                    },
+                let (header, _) =
+                    ui.allocate_exact_size(egui::vec2(width, header_height), egui::Sense::hover());
+                let close_rect = egui::Rect::from_center_size(
+                    header.right_center() - egui::vec2(15., 0.),
+                    egui::Vec2::splat(30.),
+                );
+                let close_response =
+                    controls::tool_at(ui, theme, close_rect, Icon::Close, "关闭设置", None);
+                close = close_response.clicked();
+                let divider_x = close_rect.left() - 9.;
+                ui.painter().vline(
+                    divider_x,
+                    (header.center().y - 9.)..=(header.center().y + 9.),
+                    controls::line(theme),
+                );
+                let search_right = divider_x - 10.;
+                let title_right = if wide {
+                    let search_width = (width * 0.40).min(216.);
+                    let search_rect = egui::Rect::from_min_size(
+                        egui::pos2(
+                            search_right - search_width,
+                            header.center().y - search_height / 2.,
+                        ),
+                        egui::vec2(search_width, search_height),
+                    );
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(search_rect), |ui| {
+                        self.search(ui, theme);
+                    });
+                    search_rect.left() - 9.
+                } else {
+                    let searching = self.compact_search || !self.query.is_empty();
+                    let search_button = egui::Rect::from_center_size(
+                        egui::pos2(search_right - 15., header.center().y),
+                        egui::Vec2::splat(30.),
+                    );
+                    if controls::tool_at(
+                        ui,
+                        theme,
+                        search_button,
+                        Icon::Search,
+                        "搜索设置",
+                        Some(searching),
+                    )
+                    .clicked()
+                    {
+                        self.compact_search = !searching;
+                        focus_search = !searching;
+                        if searching {
+                            self.query.clear();
+                        }
+                    }
+                    search_button.left() - 5.
+                };
+                let title_rect =
+                    egui::Rect::from_min_max(header.min, egui::pos2(title_right, header.bottom()));
+                let galley = egui::WidgetText::from(controls::title(theme, title)).into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Truncate),
+                    title_rect.width(),
+                    egui::TextStyle::Heading,
+                );
+                controls::paint_centered_text(
+                    ui.painter(),
+                    title_rect.left_center(),
+                    egui::Align::Min,
+                    galley,
+                    theme.text_color,
                 );
                 if !wide && (self.compact_search || !self.query.is_empty()) {
-                    let search = self.search(ui, theme, egui::vec2(width, search_height), font);
+                    let search = self.search(ui, theme);
                     if focus_search {
                         search.request_focus();
                     }
@@ -262,42 +351,20 @@ impl SettingsModule {
         close
     }
 
-    fn search(
-        &mut self,
-        ui: &mut egui::Ui,
-        theme: &ThemeConfig,
-        size: egui::Vec2,
-        font: egui::FontId,
-    ) -> egui::Response {
-        let radius = theme.control_radius(size);
-        let frame = egui::Frame::new()
-            .fill(theme.widget_bg_color)
-            .stroke(controls::line(theme))
-            .corner_radius(radius)
-            .inner_margin(egui::Margin::symmetric(8, 3));
+    fn search(&mut self, ui: &mut egui::Ui, theme: &ThemeConfig) -> egui::Response {
         let icon_color = controls::muted(theme);
         let prefix = egui::Atom::paint(egui::Vec2::splat(15.), move |ui, args| {
             Icon::Search.paint(ui.painter(), args.rect.center(), 15., icon_color);
         })
         .atom_align(egui::Align2::LEFT_CENTER);
         ui.spacing_mut().icon_spacing = 5.;
-        let search = ui.add(
-            controls::singleline(&mut self.query, font, Some("搜索设置"))
+        controls::field(
+            ui,
+            theme,
+            controls::singleline(&mut self.query, theme, Some("搜索设置"))
                 .id_salt("settings-search")
-                .desired_width(size.x)
-                .min_size(size)
-                .prefix(prefix)
-                .frame(frame),
-        );
-        if search.has_focus() {
-            ui.painter().rect_stroke(
-                search.rect,
-                radius,
-                egui::Stroke::new(1., theme.logo_color),
-                egui::StrokeKind::Inside,
-            );
-        }
-        search
+                .prefix(prefix),
+        )
     }
 
     fn body(&mut self, ui: &mut egui::Ui, state: &GlobalState, tx: &flume::Sender<AppEvent>) {
@@ -308,7 +375,14 @@ impl SettingsModule {
             &query,
             self.category,
             Category::General,
-            &["外观", "主题", "载入主题", &theme.name],
+            &[
+                "外观",
+                "主题",
+                "选择主题文件",
+                "载入主题",
+                "JSON",
+                &theme.name,
+            ],
         );
         let drag_visible = visible(
             &query,
@@ -345,26 +419,35 @@ impl SettingsModule {
             Category::Capture,
             &[
                 "自动保存",
+                "原始数据",
+                "收发日志",
                 "原始收发字节",
                 "可读收发日志",
                 "保存目录",
+                "BIN",
                 "磁盘空间",
                 "分段",
                 "分片",
                 "分片大小",
                 "分片时长",
+                "单个文件上限",
+                "分段时长",
                 "MiB",
                 "分钟",
                 "captures",
             ],
         );
-        egui::ScrollArea::vertical()
+        controls::scroll_area(egui::ScrollArea::vertical())
             .id_salt(("settings-content", self.category, query.is_empty()))
             .min_scrolled_height(0.)
             .max_height(ui.available_height().max(0.))
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let loading = self.theme_receiver.is_some();
+                let waiting = self.pending.is_some();
+                let theme_pending = self
+                    .pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.kind == Picker::Theme);
                 if theme_visible || drag_visible || reset_visible {
                     settings_group(ui, theme, searching, Category::General, None, |ui| {
                         settings_box(ui, theme, |ui| {
@@ -374,25 +457,23 @@ impl SettingsModule {
                                     theme,
                                     "主题",
                                     Some(&theme.name),
-                                    action_width(theme),
+                                    action_width(ui, theme, "选择主题文件…"),
                                     |ui| {
-                                        let label = if loading {
-                                            "载入中…"
-                                        } else if self.theme_path.is_some() {
-                                            "收起导入"
+                                        let label = if theme_pending {
+                                            "正在导入…"
                                         } else {
-                                            "载入主题…"
+                                            "选择主题文件…"
                                         };
-                                        if action_button(ui, theme, label, loading) {
-                                            if self.theme_path.is_some() {
-                                                self.theme_path = None;
-                                            } else {
-                                                self.theme_path = Some(String::new());
-                                            }
+                                        if action_button(ui, theme, label, waiting)
+                                            .on_hover_text(
+                                                "选择 JSON 主题文件，也可以把文件拖入设置窗口",
+                                            )
+                                            .clicked()
+                                        {
+                                            self.browse(ui.ctx(), Picker::Theme, None);
                                         }
                                     },
                                 );
-                                self.theme_import(ui, theme, tx);
                             }
                             if drag_visible {
                                 if theme_visible {
@@ -418,9 +499,10 @@ impl SettingsModule {
                                     theme,
                                     "恢复默认设置",
                                     Some("恢复默认主题与窗口设置。"),
-                                    action_width(theme),
+                                    action_width(ui, theme, "恢复默认"),
                                     |ui| {
-                                        if action_button(ui, theme, "恢复默认", loading) {
+                                        if action_button(ui, theme, "恢复默认", waiting).clicked()
+                                        {
                                             Self::restore_defaults(tx);
                                         }
                                     },
@@ -483,10 +565,24 @@ impl SettingsModule {
                         theme,
                         searching,
                         Category::Capture,
-                        Some("在下次打开串口时生效。"),
+                        Some("下次打开串口时生效"),
                         |ui| {
                             let mut preferences = state.capture_preferences.clone();
-                            capture_settings(ui, theme, &mut preferences);
+                            let default_path = self
+                                .default_capture_path
+                                .get_or_insert_with(|| {
+                                    CapturePreferences::default_directory().unwrap_or_default()
+                                })
+                                .clone();
+                            if capture_settings(ui, theme, &mut preferences, &default_path, waiting)
+                            {
+                                let folder = if preferences.uses_default_directory() {
+                                    Some(default_path).filter(|path| !path.as_os_str().is_empty())
+                                } else {
+                                    crate::core::explicit_path(&preferences.directory).ok()
+                                };
+                                self.browse(ui.ctx(), Picker::Directory, folder);
+                            }
                             if preferences != state.capture_preferences {
                                 let _ =
                                     tx.try_send(AppEvent::UpdateCapturePreferences(preferences));
@@ -500,64 +596,10 @@ impl SettingsModule {
                     && !serial_visible
                     && !capture_visible
                 {
-                    ui.label(egui::RichText::new("未找到匹配的设置").color(controls::muted(theme)));
+                    muted_label(ui, theme, "未找到匹配的设置");
                 }
             });
     }
-
-    fn theme_import(
-        &mut self,
-        ui: &mut egui::Ui,
-        theme: &ThemeConfig,
-        tx: &flume::Sender<AppEvent>,
-    ) {
-        let Some(path) = &mut self.theme_path else {
-            return;
-        };
-        let dropped = ui.input(|input| {
-            input
-                .raw
-                .dropped_files
-                .first()
-                .map(|file| file.path().to_path_buf())
-        });
-        if let Some(file) = &dropped {
-            *path = file.to_string_lossy().into_owned();
-        }
-        let label = ui.label("主题文件");
-        let input = ui
-            .add(
-                controls::singleline(
-                    path,
-                    egui::FontId::proportional(setting_font(theme)),
-                    Some("输入或拖入 JSON 文件"),
-                )
-                .desired_width(f32::INFINITY),
-            )
-            .labelled_by(label.id);
-        let submit = ui
-            .add_enabled(
-                !path.trim().is_empty() && self.theme_receiver.is_none(),
-                egui::Button::new("应用主题"),
-            )
-            .clicked();
-        let enter = input.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-        if self.theme_receiver.is_none() && (submit || enter || dropped.is_some()) {
-            match dropped.map_or_else(|| crate::core::explicit_path(path), Ok) {
-                Ok(path) => self.load_theme(ui.ctx(), path),
-                Err(error) => {
-                    let _ = tx.try_send(AppEvent::ToastRequest {
-                        text: error.to_string(),
-                        is_error: true,
-                    });
-                }
-            }
-        }
-    }
-}
-
-fn setting_font(theme: &ThemeConfig) -> f32 {
-    (theme.body_font_size as f32).clamp(11., 20.)
 }
 
 fn settings_group(
@@ -597,15 +639,6 @@ fn settings_box(ui: &mut egui::Ui, theme: &ThemeConfig, contents: impl FnOnce(&m
         });
 }
 
-fn section_title(ui: &mut egui::Ui, theme: &ThemeConfig, text: &str) {
-    ui.label(
-        egui::RichText::new(text)
-            .strong()
-            .size(setting_font(theme))
-            .color(theme.text_color),
-    );
-}
-
 fn divider(ui: &mut egui::Ui, theme: &ThemeConfig) {
     let (rect, _) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.), egui::Sense::hover());
@@ -614,42 +647,71 @@ fn divider(ui: &mut egui::Ui, theme: &ThemeConfig) {
 }
 
 fn muted_label(ui: &mut egui::Ui, theme: &ThemeConfig, text: &str) {
-    ui.add(
-        egui::Label::new(
-            egui::RichText::new(text)
-                .size((setting_font(theme) - 1.).max(11.))
-                .color(controls::muted(theme)),
-        )
-        .wrap(),
-    );
+    ui.add(egui::Label::new(controls::secondary(theme, text)).wrap());
 }
 
-fn capture_settings(ui: &mut egui::Ui, theme: &ThemeConfig, preferences: &mut CapturePreferences) {
-    section_title(ui, theme, "保存内容");
+fn capture_settings(
+    ui: &mut egui::Ui,
+    theme: &ThemeConfig,
+    preferences: &mut CapturePreferences,
+    default_path: &Path,
+    waiting: bool,
+) -> bool {
+    ui.label(controls::title(theme, "保存内容"));
     settings_box(ui, theme, |ui| {
-        switch_row(
-            ui,
-            theme,
-            "保存原始收发字节",
-            Some("分别保存发送与接收的 BIN 文件。"),
-            &mut preferences.raw,
-        );
+        switch_row(ui, theme, "原始数据（BIN）", None, &mut preferences.raw);
         divider(ui, theme);
         switch_row(
             ui,
             theme,
-            "保存可读收发日志",
-            Some("保存带时间和方向的 UTF-8 日志。"),
+            "收发日志（UTF-8）",
+            None,
             &mut preferences.readable,
         );
     });
-    ui.add_space(8.);
-    section_title(ui, theme, "分片规则");
+    ui.add_space(9.);
+    let label = ui.label(controls::title(theme, "保存目录"));
+    let default_path = if default_path.as_os_str().is_empty() {
+        "程序目录下的 captures".to_owned()
+    } else {
+        display_path(default_path)
+    };
+    let path_field = controls::field(
+        ui,
+        theme,
+        controls::singleline(&mut preferences.directory, theme, Some(&default_path))
+            .id_salt("capture-directory"),
+    )
+    .labelled_by(label.id);
+    path_field.on_hover_ui(|ui| {
+        if preferences.uses_default_directory() {
+            ui.label(&default_path);
+        } else {
+            ui.label(&preferences.directory);
+        }
+        muted_label(ui, theme, "相对路径以程序目录为起点。");
+    });
+    let mut browse = false;
+    ui.horizontal_wrapped(|ui| {
+        browse = ui
+            .add_enabled(!waiting, egui::Button::new("浏览…"))
+            .on_hover_text("选择保存目录")
+            .clicked();
+        if !preferences.uses_default_directory()
+            && ui
+                .add_enabled(!waiting, egui::Button::new("恢复默认目录"))
+                .clicked()
+        {
+            preferences.directory.clear();
+        }
+    });
+    ui.add_space(9.);
+    ui.label(controls::title(theme, "分段"));
     settings_box(ui, theme, |ui| {
         limit_row(
             ui,
             theme,
-            "分片大小",
+            "单个文件上限",
             " MiB",
             &mut preferences.segment_size_mib,
         );
@@ -657,41 +719,39 @@ fn capture_settings(ui: &mut egui::Ui, theme: &ThemeConfig, preferences: &mut Ca
         limit_row(
             ui,
             theme,
-            "分片时长",
+            "分段时长",
             " 分钟",
             &mut preferences.segment_duration_minutes,
         );
     });
-    muted_label(
-        ui,
-        theme,
-        "任一文件将超过大小上限，或分片达到时长上限时，开始新分片。",
-    );
-    ui.add_space(8.);
-    let label = ui.label(
-        egui::RichText::new("保存目录")
-            .strong()
-            .size(setting_font(theme))
-            .color(theme.text_color),
-    );
-    ui.add(
-        controls::singleline(
-            &mut preferences.directory,
-            egui::FontId::proportional(setting_font(theme)),
-            Some("程序目录下的 captures"),
-        )
-        .id_salt("capture-directory")
-        .desired_width(f32::INFINITY)
-        .min_size(egui::vec2(0., 34.)),
-    )
-    .labelled_by(label.id)
-    .on_hover_text("可输入或粘贴目录。相对路径从程序目录开始。");
-    muted_label(ui, theme, "相对路径从程序目录开始，也可以填写绝对路径。");
-    muted_label(
-        ui,
-        theme,
-        "每次连接单独建档。可用空间低于 256 MiB 时停止保存并提示，已有文件保留。",
-    );
+    ui.add_space(4.);
+    ui.collapsing("保存说明", |ui| {
+        muted_label(
+            ui,
+            theme,
+            "启用任一格式后，每次连接单独建档。BIN 分开保存接收与发送，日志保留时间与方向。",
+        );
+        muted_label(
+            ui,
+            theme,
+            "任一文件即将超过上限，或达到分段时长时，开始新一段。",
+        );
+        muted_label(
+            ui,
+            theme,
+            "可用空间低于 256 MiB 时停止保存并提示，已有文件保留。",
+        );
+    });
+    browse
+}
+
+fn display_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else {
+        text.strip_prefix(r"\\?\").unwrap_or(&text).to_owned()
+    }
 }
 
 fn limit_row(
@@ -707,17 +767,13 @@ fn limit_row(
         let mut draft = ui
             .data(|data| data.get_temp::<String>(draft_id))
             .unwrap_or_else(|| value.to_string());
-        let response = ui.add(
-            controls::singleline(
-                &mut draft,
-                egui::FontId::proportional(setting_font(theme)),
-                None,
-            )
-            .id_salt("capture-limit")
-            .desired_width(width)
-            .min_size(egui::vec2(width, 29.))
-            .char_limit(10)
-            .suffix(egui::RichText::new(unit).color(controls::muted(theme))),
+        let response = controls::field(
+            ui,
+            theme,
+            controls::singleline(&mut draft, theme, None)
+                .id_salt("capture-limit")
+                .char_limit(10)
+                .suffix(controls::field_label(theme, unit)),
         );
         let focused = response.has_focus();
         let parsed = draft.trim().parse::<std::num::NonZeroU32>();
@@ -754,18 +810,27 @@ fn format_choice(ui: &mut egui::Ui, theme: &ThemeConfig, format: &mut DisplayMod
     }
 }
 
-fn action_button(ui: &mut egui::Ui, theme: &ThemeConfig, label: &str, disabled: bool) -> bool {
+fn action_button(
+    ui: &mut egui::Ui,
+    theme: &ThemeConfig,
+    label: &str,
+    disabled: bool,
+) -> egui::Response {
+    let height = controls::field_height(ui, theme);
     ui.add_enabled(
         !disabled,
-        egui::Button::new(egui::RichText::new(label).size(setting_font(theme)))
-            .min_size(egui::vec2(action_width(theme), 28.)),
+        egui::Button::new(label).min_size(egui::vec2(ui.available_width(), height)),
     )
     .on_hover_cursor(egui::CursorIcon::PointingHand)
-    .clicked()
 }
 
-fn action_width(theme: &ThemeConfig) -> f32 {
-    (setting_font(theme) * 5.3 + 18.).max(100.)
+fn action_width(ui: &egui::Ui, theme: &ThemeConfig, label: &str) -> f32 {
+    let text = ui.painter().layout_no_wrap(
+        label.to_owned(),
+        controls::body_font(theme),
+        theme.text_color,
+    );
+    (text.size().x + 22.).max(100.)
 }
 
 fn setting_row(
@@ -778,7 +843,7 @@ fn setting_row(
 ) -> egui::Rect {
     let label_ui = |ui: &mut egui::Ui| {
         ui.spacing_mut().item_spacing.y = 2.;
-        ui.add(egui::Label::new(egui::RichText::new(label).size(setting_font(theme))).wrap());
+        ui.add(egui::Label::new(controls::field_label(theme, label)).wrap());
         if let Some(text) = detail {
             muted_label(ui, theme, text);
         }
@@ -790,12 +855,13 @@ fn setting_row(
         ui.painter()
             .layout_no_wrap(
                 label.to_owned(),
-                egui::FontId::proportional(setting_font(theme)),
+                controls::body_font(theme),
                 theme.text_color,
             )
             .size()
             .x
     };
+    let height = controls::field_height(ui, theme);
     ui.push_id(label, |ui| {
         if control_width > 32.
             && width - control_width - ui.spacing().item_spacing.x < min_label_width
@@ -804,7 +870,7 @@ fn setting_row(
             action(ui);
         } else {
             ui.allocate_ui_with_layout(
-                egui::vec2(width, 28.),
+                egui::vec2(width, height),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
                     let label_width = width - control_width - ui.spacing().item_spacing.x;
@@ -813,10 +879,14 @@ fn setting_row(
                     } else {
                         egui::Layout::left_to_right(egui::Align::Center)
                     };
-                    ui.allocate_ui_with_layout(egui::vec2(label_width, 28.), label_layout, |ui| {
-                        ui.set_width(label_width);
-                        label_ui(ui);
-                    });
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(label_width, height),
+                        label_layout,
+                        |ui| {
+                            ui.set_width(label_width);
+                            label_ui(ui);
+                        },
+                    );
                     action(ui);
                 },
             );
@@ -834,12 +904,12 @@ fn switch_row(
     value: &mut bool,
 ) -> bool {
     let rect = setting_row(ui, theme, label, detail, 30., |ui| {
-        ui.allocate_space(egui::vec2(30., 24.));
+        ui.allocate_space(egui::vec2(30., controls::field_height(ui, theme)));
     });
     controls::switch_in_rect(ui, theme, rect, label, value).changed()
 }
 
-fn read_theme_file(path: &std::path::Path) -> Result<String, String> {
+fn read_theme_file(path: &Path) -> Result<String, String> {
     const MAX_BYTES: u64 = 1024 * 1024;
     let mut bytes = Vec::new();
     std::fs::File::open(path)
@@ -849,6 +919,20 @@ fn read_theme_file(path: &std::path::Path) -> Result<String, String> {
         return Err("主题文件不应超过 1 MB".to_owned());
     }
     String::from_utf8(bytes).map_err(|err| err.to_string())
+}
+
+fn parse_theme_file(path: &Path) -> Result<ThemeConfig, String> {
+    let json = read_theme_file(path).map_err(|error| format!("读取主题失败：{error}"))?;
+    parse_theme(&json)
+}
+
+fn parse_theme(json: &str) -> Result<ThemeConfig, String> {
+    let theme: ThemeConfig =
+        serde_json::from_str(json).map_err(|error| format!("主题格式无效：{error}"))?;
+    if theme.title_bar_height == 0 || theme.heading_font_size == 0 || theme.body_font_size == 0 {
+        return Err("标题栏高度和字号必须大于 0".to_owned());
+    }
+    Ok(theme)
 }
 
 fn visible(query: &str, current: Category, category: Category, labels: &[&str]) -> bool {
@@ -867,13 +951,9 @@ fn sidebar_item(
     category: Category,
     selected: bool,
 ) -> bool {
-    let wide = ui.available_width() >= (44. + 5. * setting_font(theme)).max(128.);
-    let font = egui::FontId::proportional(if wide {
-        setting_font(theme)
-    } else {
-        setting_font(theme).min(13.)
-    });
-    let height = if wide { 40. } else { 45. };
+    let font = controls::body_font(theme);
+    let wide = ui.available_width() >= (44. + 5. * font.size).max(128.);
+    let height = controls::field_height(ui, theme) + if wide { 10. } else { 15. };
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), height),
         egui::Sense::click(),
@@ -922,13 +1002,13 @@ fn sidebar_item(
         (
             rect.left_center() + egui::vec2(17., 0.),
             rect.left_center() + egui::vec2(34., 0.),
-            egui::Align2::LEFT_CENTER,
+            egui::Align::Min,
         )
     } else {
         (
             rect.center_top() + egui::vec2(0., 13.),
             rect.center_bottom() - egui::vec2(0., 12.),
-            egui::Align2::CENTER_CENTER,
+            egui::Align::Center,
         )
     };
     category.icon().paint(
@@ -941,19 +1021,26 @@ fn sidebar_item(
             controls::muted(theme)
         },
     );
-    ui.painter().text(
-        text_pos,
-        align,
-        category.label(),
-        font,
-        if active {
-            theme.logo_color
-        } else {
-            theme.text_color
-        },
+    let color = if active {
+        theme.logo_color
+    } else {
+        theme.text_color
+    };
+    let galley = egui::WidgetText::from(
+        egui::RichText::new(category.label())
+            .font(font)
+            .color(color),
+    )
+    .into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        (rect.right() - if wide { text_pos.x } else { rect.left() } - 4.).max(0.),
+        egui::TextStyle::Body,
     );
+    controls::paint_centered_text(ui.painter(), text_pos, align, galley, color);
     response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(category.label())
         .clicked()
 }
 
@@ -963,10 +1050,10 @@ mod tests {
 
     #[test]
     fn search_keeps_hint_text_input_and_cursor_on_the_header_centerline() {
-        for (size, font, scale) in [
-            (egui::vec2(1040., 660.), 14, 1.),
-            (egui::vec2(390., 340.), 14, 1.25),
-            (egui::vec2(1040., 660.), 20, 1.5),
+        for (size, font, scale, inline_search) in [
+            (egui::vec2(1040., 660.), 14, 1., true),
+            (egui::vec2(390., 340.), 14, 1.25, false),
+            (egui::vec2(1040., 660.), 20, 1.5, true),
         ] {
             let ctx = egui::Context::default();
             crate::setup_custom_fonts(&ctx);
@@ -990,32 +1077,47 @@ mod tests {
                     .get_mut(&egui::ViewportId::ROOT)
                     .unwrap()
                     .native_pixels_per_point = Some(scale);
-                ctx.run_ui(input, |ui| assert!(!settings.show(ui.ctx(), &state, &tx)))
+                let mut output = ctx.run_ui(input, |ui| {
+                    assert!(!settings.show(ui.ctx(), &state, &tx));
+                });
+                output.textures_delta.clear();
+                output
             };
             frame(Vec::new());
             let empty = frame(Vec::new());
+            let hint = painted_text(&empty, "搜索设置").visual_bounding_rect();
             let search_box = empty
                 .shapes
                 .iter()
                 .find_map(|shape| match &shape.shape {
-                    egui::Shape::Rect(shape) if shape.fill == state.theme.widget_bg_color => {
+                    egui::Shape::Rect(shape)
+                        if shape.fill == state.theme.widget_bg_color
+                            && shape.rect.contains(hint.center()) =>
+                    {
                         Some(shape.rect)
                     }
                     _ => None,
                 })
                 .expect("settings search frame");
-            let hint = painted_text(&empty, "搜索设置").visual_bounding_rect();
             let title = painted_text(&empty, "设置").visual_bounding_rect();
             let center = search_box.center().y;
             assert!(
                 (hint.center().y - center).abs() <= 1.5,
                 "{hint:?} {search_box:?}"
             );
-            assert!(
-                (title.center().y - center).abs() <= 1.5,
-                "{title:?} {search_box:?}"
-            );
-            for x in [search_box.left() + 16., search_box.right() + 21.] {
+            if inline_search {
+                assert!(
+                    (title.center().y - center).abs() <= 1.5,
+                    "{title:?} {search_box:?}"
+                );
+            } else {
+                assert!(
+                    title.bottom() < search_box.top(),
+                    "{title:?} {search_box:?}"
+                );
+            }
+            let close_icon_x = inline_search.then_some(search_box.right() + 34.);
+            for x in std::iter::once(search_box.left() + 16.).chain(close_icon_x) {
                 let anchor = egui::pos2(x, center);
                 let icon = empty
                     .shapes
@@ -1066,10 +1168,11 @@ mod tests {
             frame(vec![egui::Event::Text("搜索设置".to_owned())]);
             let filled = frame(Vec::new());
             let value = painted_text(&filled, "搜索设置").visual_bounding_rect();
-            // Native text editing snaps its origin to device pixels separately from the hint atom.
+            // 编辑器和提示文字独立对齐物理像素，窄窗的搜索行还会单独对齐。
             let one_pixel = 1.01 / scale;
+            let vertical_tolerance = if inline_search { one_pixel } else { 2. / scale };
             assert!(
-                (value.center().y - hint.center().y).abs() <= one_pixel,
+                (value.center().y - hint.center().y).abs() <= vertical_tolerance,
                 "{value:?} {hint:?}"
             );
             assert!(
@@ -1180,7 +1283,7 @@ mod tests {
                 let body_label = match category {
                     Category::General => "主题",
                     Category::Serial => "接收格式",
-                    Category::Capture => "保存原始收发字节",
+                    Category::Capture => "原始数据（BIN）",
                 };
                 let control = text_positions(&output, body_label)[0];
                 assert!(window.contains(control));
@@ -1204,7 +1307,7 @@ mod tests {
         let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024., 650.));
         render(&ctx, &mut settings, &state, &tx, window, Vec::new());
         let output = render(&ctx, &mut settings, &state, &tx, window, Vec::new());
-        let toggle = text_positions(&output, "保存原始收发字节")[0];
+        let toggle = text_positions(&output, "原始数据（BIN）")[0];
         let serial = text_positions(&output, Category::Serial.label())[0];
         for position in [toggle, serial] {
             let events = |pressed| {
@@ -1243,34 +1346,56 @@ mod tests {
         let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(352., 272.));
         render(&ctx, &mut settings, &state, &tx, window, Vec::new());
         let output = render(&ctx, &mut settings, &state, &tx, window, Vec::new());
-        let pointer = text_positions(&output, "保存原始收发字节")[0];
-        let end_note = "每次连接单独建档。可用空间低于 256 MiB 时停止保存并提示，已有文件保留。";
+        let pointer = text_positions(&output, "原始数据（BIN）")[0];
+        let end_note = "可用空间低于 256 MiB 时停止保存并提示，已有文件保留。";
         assert!(text_positions(&output, end_note).is_empty());
-        render(
-            &ctx,
-            &mut settings,
-            &state,
-            &tx,
-            window,
-            vec![
-                egui::Event::PointerMoved(pointer),
-                egui::Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Point,
-                    delta: egui::vec2(0., -800.),
-                    phase: egui::TouchPhase::Move,
-                    source: egui::MouseWheelSource::Wheel,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ],
-        );
+        let wheel = |delta| egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0., delta),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        };
         let mut directory_seen = false;
-        for _ in 0..12 {
-            let output = render(&ctx, &mut settings, &state, &tx, window, Vec::new());
+        for _ in 0..14 {
+            let output = render(
+                &ctx,
+                &mut settings,
+                &state,
+                &tx,
+                window,
+                vec![egui::Event::PointerMoved(pointer), wheel(-35.)],
+            );
             directory_seen |= !text_positions(&output, "保存目录").is_empty();
         }
         let output = render(&ctx, &mut settings, &state, &tx, window, Vec::new());
         assert!(directory_seen);
-        assert!(!text_positions(&output, end_note).is_empty());
+        assert!(text_positions(&output, end_note).is_empty());
+        let help = text_positions(&output, "保存说明")[0];
+        for pressed in [true, false] {
+            render(
+                &ctx,
+                &mut settings,
+                &state,
+                &tx,
+                window,
+                vec![
+                    egui::Event::PointerMoved(help),
+                    egui::Event::PointerButton {
+                        pos: help,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        let mut help_seen = false;
+        for _ in 0..12 {
+            let output = render(&ctx, &mut settings, &state, &tx, window, vec![wheel(-100.)]);
+            help_seen |= !text_positions(&output, end_note).is_empty();
+        }
+        assert!(help_seen);
     }
 
     fn render(
@@ -1286,9 +1411,12 @@ mod tests {
             events,
             ..Default::default()
         };
-        ctx.run_ui(input, |ui| {
+        let mut output = ctx.run_ui(input, |ui| {
+            controls::apply_theme(ui, &state.theme);
             assert!(!settings.show(ui.ctx(), state, tx));
-        })
+        });
+        output.textures_delta.clear();
+        output
     }
 
     fn text_positions(output: &egui::FullOutput, text: &str) -> Vec<egui::Pos2> {
@@ -1328,12 +1456,18 @@ mod tests {
         let mut settings = SettingsModule::new();
         let (app_tx, app_rx) = flume::unbounded();
         let (file_tx, file_rx) = flume::bounded(1);
-        settings.theme_receiver = Some(file_rx);
+        settings.pending = Some(PendingSelection {
+            kind: Picker::Theme,
+            receiver: file_rx,
+        });
         file_tx
-            .send(Ok(include_str!("../../strawberry_theme.json").to_owned()))
+            .send(
+                parse_theme(include_str!("../../strawberry_theme.json"))
+                    .map(|theme| Some(Selection::Theme(theme))),
+            )
             .unwrap();
 
-        settings.poll_theme(&app_tx);
+        settings.poll_selection(&GlobalState::default(), &app_tx);
 
         let AppEvent::UpdateTheme(theme) = app_rx.try_recv().unwrap() else {
             panic!("导入主题后未更新主题");
@@ -1347,7 +1481,81 @@ mod tests {
                 ..
             }
         ));
-        assert!(settings.theme_receiver.is_none());
+        assert!(settings.pending.is_none());
+    }
+
+    #[test]
+    fn cancelled_invalid_and_late_selections_preserve_settings() {
+        let (app_tx, app_rx) = flume::unbounded();
+        let mut settings = SettingsModule::new();
+        let mut state = GlobalState::default();
+        for kind in [Picker::Theme, Picker::Directory] {
+            let (tx, receiver) = flume::bounded(1);
+            settings.pending = Some(PendingSelection { kind, receiver });
+            tx.send(Ok(None)).unwrap();
+            settings.poll_selection(&state, &app_tx);
+            assert!(settings.pending.is_none());
+            assert!(app_rx.is_empty());
+        }
+        let (tx, receiver) = flume::bounded(1);
+        settings.pending = Some(PendingSelection {
+            kind: Picker::Theme,
+            receiver,
+        });
+        tx.send(parse_theme("{").map(|theme| Some(Selection::Theme(theme))))
+            .unwrap();
+        settings.poll_selection(&state, &app_tx);
+        assert!(matches!(
+            app_rx.try_recv(),
+            Ok(AppEvent::ToastRequest { is_error: true, .. })
+        ));
+        assert!(app_rx.is_empty());
+
+        let (tx, receiver) = flume::bounded(1);
+        settings.pending = Some(PendingSelection {
+            kind: Picker::Directory,
+            receiver,
+        });
+        settings.close();
+        assert!(tx
+            .send(Ok(Some(Selection::Directory("late".into()))))
+            .is_err());
+        settings.poll_selection(&state, &app_tx);
+        assert!(app_rx.is_empty());
+
+        let (tx, receiver) = flume::bounded(1);
+        settings.pending = Some(PendingSelection {
+            kind: Picker::Directory,
+            receiver,
+        });
+        state.capture_preferences.readable = true;
+        tx.send(Ok(Some(Selection::Directory("chosen folder".into()))))
+            .unwrap();
+        settings.poll_selection(&state, &app_tx);
+        assert!(
+            matches!(app_rx.try_recv(), Ok(AppEvent::UpdateCapturePreferences(prefs))
+            if prefs.directory == "chosen folder" && prefs.readable)
+        );
+    }
+
+    #[test]
+    fn default_folder_hint_keeps_the_portable_capture_setting_empty() {
+        let ctx = egui::Context::default();
+        crate::setup_custom_fonts(&ctx);
+        let state = GlobalState::default();
+        let (tx, rx) = flume::unbounded();
+        let mut settings = SettingsModule {
+            category: Category::Capture,
+            ..Default::default()
+        };
+        let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024., 650.));
+        render(&ctx, &mut settings, &state, &tx, window, Vec::new());
+        let output = render(&ctx, &mut settings, &state, &tx, window, Vec::new());
+        let resolved = CapturePreferences::default_directory().unwrap();
+        assert!(resolved.is_absolute() && resolved.ends_with("captures"));
+        assert!(!text_positions(&output, &display_path(&resolved)).is_empty());
+        assert!(state.capture_preferences.directory.is_empty());
+        assert!(rx.is_empty());
     }
 
     #[test]

@@ -65,11 +65,20 @@ impl CapturePreferences {
     }
 
     pub fn prepare_directory(&self) -> io::Result<PathBuf> {
-        if self.directory.trim().trim_matches('"').trim().is_empty() {
+        if self.uses_default_directory() {
             portable_subdirectory("captures")
         } else {
             explicit_path(&self.directory)
         }
+    }
+
+    pub fn uses_default_directory(&self) -> bool {
+        self.directory.trim().trim_matches('"').trim().is_empty()
+    }
+
+    pub fn default_directory() -> io::Result<PathBuf> {
+        let path = program_directory()?.join("captures");
+        Ok(resolve_portable_path(&path).ok().flatten().unwrap_or(path))
     }
 }
 
@@ -386,8 +395,10 @@ mod tests {
     }
 
     fn config_test_path(test: &str) -> PathBuf {
-        let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target/config-tests")
+        let directory = crate::core::program_directory()
+            .unwrap()
+            .join("test-data")
+            .join("config")
             .join(format!("{test}-{}", std::process::id()));
         fs::create_dir_all(&directory).unwrap();
         directory.join(CONFIG_FILE)

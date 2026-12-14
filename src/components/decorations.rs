@@ -6,8 +6,6 @@ pub enum WindowButton {
     Close,
     Maximize,
     Minimize,
-    Settings,
-    Commands,
 }
 
 impl WindowButton {
@@ -17,8 +15,6 @@ impl WindowButton {
             Self::Maximize if is_maximized => Icon::RestoreWindow,
             Self::Maximize => Icon::Maximize,
             Self::Minimize => Icon::Minimize,
-            Self::Settings => Icon::Settings,
-            Self::Commands => Icon::PanelOpen,
         }
     }
 }
@@ -60,7 +56,7 @@ mod tests {
                     .native_pixels_per_point = Some(scale);
                 let mut centers = Vec::new();
                 let ctx = Context::default();
-                let output = ctx.run_ui(input, |ui| {
+                let mut output = ctx.run_ui(input, |ui| {
                     for (index, button) in buttons.into_iter().enumerate() {
                         let nominal_center =
                             Pos2::new(close_x - (2 - index) as f32 * pitch, margin + height / 2.0);
@@ -83,6 +79,7 @@ mod tests {
                         }
                     }
                 });
+                output.textures_delta.clear();
                 let meshes = output.shapes.iter().filter_map(|shape| match &shape.shape {
                     Shape::Mesh(mesh) => Some(mesh),
                     _ => None,
@@ -118,9 +115,7 @@ mod tests {
         set.insert(WindowButton::Close);
         set.insert(WindowButton::Maximize);
         set.insert(WindowButton::Minimize);
-        set.insert(WindowButton::Settings);
-        set.insert(WindowButton::Commands);
-        assert_eq!(set.len(), 5);
+        assert_eq!(set.len(), 3);
     }
 
     #[test]
@@ -128,7 +123,6 @@ mod tests {
         assert!(WindowButton::Close == WindowButton::Close);
         assert!(WindowButton::Maximize == WindowButton::Maximize);
         assert!(WindowButton::Minimize == WindowButton::Minimize);
-        assert!(WindowButton::Settings == WindowButton::Settings);
         assert!(WindowButton::Close != WindowButton::Maximize);
     }
 
@@ -138,17 +132,13 @@ mod tests {
             WindowButton::Close,
             WindowButton::Maximize,
             WindowButton::Minimize,
-            WindowButton::Settings,
-            WindowButton::Commands,
         ];
-        assert_eq!(variants.len(), 5);
+        assert_eq!(variants.len(), 3);
         for v in variants {
             assert!(
                 matches!(v, WindowButton::Close)
                     || matches!(v, WindowButton::Maximize)
                     || matches!(v, WindowButton::Minimize)
-                    || matches!(v, WindowButton::Settings)
-                    || matches!(v, WindowButton::Commands)
             );
         }
     }

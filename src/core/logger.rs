@@ -123,8 +123,10 @@ mod tests {
 
     #[test]
     fn cleanup_only_removes_expired_comet_logs() {
-        let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target/log-tests")
+        let directory = crate::core::program_directory()
+            .unwrap()
+            .join("test-data")
+            .join("logs")
             .join(std::process::id().to_string());
         fs::create_dir_all(&directory).unwrap();
         let expired = directory.join("comet_20210101_120000_123.log");

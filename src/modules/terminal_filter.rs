@@ -153,25 +153,14 @@ struct Pattern {
 }
 
 impl Pattern {
-    fn show(
-        &mut self,
-        ui: &mut egui::Ui,
-        t: &ThemeConfig,
-        key: &str,
-        hint: &str,
-        width: f32,
-    ) -> bool {
-        let edit = ui.add(
-            controls::singleline(
-                &mut self.value,
-                egui::TextStyle::Body.resolve(ui.style()),
-                Some(hint),
-            )
-            .desired_width(width),
-        );
+    fn edit(&mut self, ui: &mut egui::Ui, t: &ThemeConfig, hint: &str) -> egui::Response {
+        controls::field(ui, t, controls::singleline(&mut self.value, t, Some(hint)))
+    }
+
+    fn kind_menu(&mut self, ui: &mut egui::Ui) -> bool {
         let before = self.kind;
-        egui::ComboBox::from_id_salt(key)
-            .width(59.)
+        egui::ComboBox::from_id_salt("kind")
+            .width(controls::COMPACT_SELECT_WIDTH)
             .selected_text(self.kind.label())
             .icon(controls::chevron)
             .show_ui(ui, |ui| {
@@ -179,7 +168,10 @@ impl Pattern {
                     ui.selectable_value(&mut self.kind, kind, kind.label());
                 }
             });
-        let changed = edit.changed() || self.kind != before;
+        self.kind != before
+    }
+
+    fn update(&mut self, ui: &mut egui::Ui, t: &ThemeConfig, changed: bool) {
         if changed {
             match self.kind.compile(&self.value) {
                 Ok(matcher) => {
@@ -193,14 +185,17 @@ impl Pattern {
             }
         }
         if let Some(error) = &self.error {
-            badge(ui, Icon::Warning, t.btn_close_bg).on_hover_text(error);
+            ui.add(
+                egui::Label::new(controls::secondary(t, error).color(t.btn_close_bg)).truncate(),
+            )
+            .on_hover_text(error);
         }
-        changed
     }
 }
 
 #[derive(Default)]
 struct Rule {
+    id: u64,
     exclude: bool,
     pattern: Pattern,
 }
@@ -227,9 +222,10 @@ struct RecordMatches {
 
 #[derive(Default)]
 pub(super) struct TerminalFilters {
-    pub(super) open: bool,
+    focus_search: bool,
     search: Pattern,
     rules: Vec<Rule>,
+    next_rule_id: u64,
     pub(super) visible: Vec<usize>,
     records: HashMap<RecordId, RecordMatches>,
     hits: Vec<SearchHit>,
@@ -266,7 +262,6 @@ impl TerminalFilters {
 
     #[cfg(test)]
     pub(super) fn set_test_search(&mut self, value: &str) {
-        self.open = true;
         self.search = Pattern {
             value: value.into(),
             kind: MatchKind::Text,
@@ -278,82 +273,156 @@ impl TerminalFilters {
         self.invalidate();
     }
 
+    pub(super) fn focus_search(&mut self) {
+        self.focus_search = true;
+    }
+
     pub(super) fn show(&mut self, ui: &mut egui::Ui, t: &ThemeConfig) {
-        let width = (ui.available_width() * 0.30).clamp(105., 205.);
-        ui.horizontal_wrapped(|ui| {
-            if self
-                .search
-                .show(ui, t, "search-kind", "搜索收发内容", width)
-            {
-                self.dirty = true;
-                self.first_hit_pending = true;
-                self.selected = None;
-                self.jump_to = None;
-            }
-            ui.add_enabled_ui(!self.hits.is_empty(), |ui| {
-                if controls::tool(ui, t, Icon::Up, "上一个匹配", None).clicked() {
-                    self.navigate(false);
-                }
-                if controls::tool(ui, t, Icon::Down, "下一个匹配", None).clicked() {
-                    self.navigate(true);
+        let kind_changed = ui
+            .horizontal(|ui| {
+                ui.label(controls::title(t, "搜索内容"));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    self.search.kind_menu(ui)
+                })
+                .inner
+            })
+            .inner;
+        let edit = self.search.edit(ui, t, "搜索收发记录");
+        if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            self.navigate(!ui.input(|i| i.modifiers.shift));
+            edit.request_focus();
+        }
+        if std::mem::take(&mut self.focus_search) {
+            edit.request_focus();
+            edit.scroll_to_me(None);
+        }
+        let changed = edit.changed() || kind_changed;
+        self.search.update(ui, t, changed);
+        if changed {
+            self.dirty = true;
+            self.first_hit_pending = true;
+            self.selected = None;
+            self.jump_to = None;
+        }
+        ui.horizontal(|ui| {
+            let number = self.selected.map_or(0, |index| index + 1);
+            let extra = if self.search_truncated { "+" } else { "" };
+            let status = if self.search.value.is_empty() {
+                "搜索仅高亮匹配内容".to_owned()
+            } else if self.hits.is_empty() {
+                "未找到匹配项".to_owned()
+            } else {
+                format!("第 {number} 项，共 {}{extra} 项", self.hits.len())
+            };
+            ui.label(controls::secondary(t, status));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_enabled_ui(!self.hits.is_empty(), |ui| {
+                    if controls::tool(ui, t, Icon::Down, "下一个匹配 (Enter)", None).clicked()
+                    {
+                        self.navigate(true);
+                    }
+                    if controls::tool(ui, t, Icon::Up, "上一个匹配 (Shift+Enter)", None).clicked()
+                    {
+                        self.navigate(false);
+                    }
+                });
+            });
+        });
+        ui.add_space(3.);
+        ui.separator();
+        ui.add_space(3.);
+        let mut added = false;
+        ui.horizontal(|ui| {
+            ui.label(controls::title(t, "筛选规则"));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(
+                        self.rules.len() < MAX_RULES,
+                        egui::Button::new(egui::RichText::new("＋ 添加规则").color(t.logo_color)),
+                    )
+                    .on_disabled_hover_text(format!("最多添加 {MAX_RULES} 条规则"))
+                    .clicked()
+                {
+                    self.next_rule_id += 1;
+                    self.rules.push(Rule {
+                        id: self.next_rule_id,
+                        ..Rule::default()
+                    });
+                    added = true;
                 }
             });
-            if !self.search.value.is_empty() {
-                let number = self.selected.map_or(0, |index| index + 1);
-                let extra = if self.search_truncated { "+" } else { "" };
-                ui.label(format!("{number} / {}{extra}", self.hits.len()));
-            }
-            if ui
-                .add_enabled(self.rules.len() < MAX_RULES, egui::Button::new("添加规则"))
-                .clicked()
-            {
-                self.rules.push(Rule::default());
-            }
         });
-
-        if !self.rules.is_empty() {
-            let mut remove = None;
-            let max_height = (ui.available_height() * 0.43).clamp(32., 116.);
-            egui::ScrollArea::vertical()
-                .id_salt("filter-rules")
-                .max_height(max_height)
-                .min_scrolled_height(0.)
-                .show(ui, |ui| {
-                    for (index, rule) in self.rules.iter_mut().enumerate() {
-                        ui.push_id(index, |ui| {
-                            ui.horizontal_wrapped(|ui| {
+        ui.label(controls::secondary(
+            t,
+            "包含规则满足一条即可，排除规则优先。",
+        ));
+        let mut remove = None;
+        let rule_count = self.rules.len();
+        for (index, rule) in self.rules.iter_mut().enumerate() {
+            ui.add_space(3.);
+            ui.push_id(rule.id, |ui| {
+                egui::Frame::NONE
+                    .fill(t.title_bg_color.gamma_multiply(0.60))
+                    .stroke(controls::line(t))
+                    .corner_radius(t.control_radius(egui::vec2(100., 28.)))
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 4.;
+                        let (before, kind_changed) = ui
+                            .horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 5.;
                                 let (dot, _) = ui.allocate_exact_size(
-                                    egui::Vec2::splat(16.),
+                                    egui::Vec2::splat(14.),
                                     egui::Sense::hover(),
                                 );
                                 ui.painter()
                                     .circle_filled(dot.center(), 4., rule_color(index));
                                 let before = rule.exclude;
                                 egui::ComboBox::from_id_salt("rule-operation")
-                                    .width(56.)
+                                    .width(controls::COMPACT_SELECT_WIDTH)
                                     .selected_text(if rule.exclude { "排除" } else { "包含" })
                                     .icon(controls::chevron)
                                     .show_ui(ui, |ui| {
                                         ui.selectable_value(&mut rule.exclude, false, "包含");
                                         ui.selectable_value(&mut rule.exclude, true, "排除");
                                     });
-                                if rule.pattern.show(ui, t, "rule-kind", "匹配内容", width)
-                                    || before != rule.exclude
-                                {
-                                    self.dirty = true;
-                                }
-                                if controls::tool(ui, t, Icon::Close, "移除此规则", None).clicked()
+                                let changed = rule.pattern.kind_menu(ui);
+                                (before, changed)
+                            })
+                            .inner;
+                        let edit = ui
+                            .horizontal(|ui| {
+                                let edit_width = (ui.available_width()
+                                    - controls::TOOL_SIZE
+                                    - ui.spacing().item_spacing.x)
+                                    .max(1.);
+                                let edit = ui
+                                    .allocate_ui_with_layout(
+                                        egui::vec2(edit_width, controls::field_height(ui, t)),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| rule.pattern.edit(ui, t, "匹配内容"),
+                                    )
+                                    .inner;
+                                if controls::tool(ui, t, Icon::Trash, "移除此规则", None).clicked()
                                 {
                                     remove = Some(index);
                                 }
-                            });
-                        });
-                    }
-                });
-            if let Some(index) = remove {
-                self.rules.remove(index);
-                self.dirty = true;
-            }
+                                edit
+                            })
+                            .inner;
+                        if added && index + 1 == rule_count {
+                            edit.request_focus();
+                            edit.scroll_to_me(None);
+                        }
+                        let changed = edit.changed() || kind_changed;
+                        rule.pattern.update(ui, t, changed);
+                        self.dirty |= changed || before != rule.exclude;
+                    });
+            });
+        }
+        if let Some(index) = remove {
+            self.rules.remove(index);
+            self.dirty = true;
         }
         if self.dirty {
             ui.ctx().request_repaint();
@@ -481,12 +550,7 @@ impl TerminalFilters {
                 || previous.fragment != hit.fragment
                 || previous.display_format != hit.display_format
         });
-        if self.open
-            && (self.first_hit_pending
-                || pending_jump
-                || moved
-                || previous.is_some() && same.is_none())
-        {
+        if self.first_hit_pending || pending_jump || moved || previous.is_some() && same.is_none() {
             self.jump_to = Some(hit.jump.clone());
         }
         self.first_hit_pending = false;
@@ -504,8 +568,8 @@ impl TerminalFilters {
         }
     }
 
-    pub(super) fn take_jump(&mut self) -> Option<SearchJump> {
-        self.jump_to.take().filter(|_| self.open)
+    pub(super) fn take_jump(&mut self, panel_open: bool) -> Option<SearchJump> {
+        self.jump_to.take().filter(|_| panel_open)
     }
 
     pub(super) fn target_x(
@@ -648,12 +712,6 @@ impl TerminalFilters {
         }
     }
 }
-fn badge(ui: &mut egui::Ui, icon: Icon, color: egui::Color32) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(17.), egui::Sense::hover());
-    icon.paint(ui.painter(), rect.center(), 17., color);
-    response
-}
-
 fn rule_color(index: usize) -> egui::Color32 {
     let [r, g, b] = [
         [240, 156, 38],
@@ -680,6 +738,143 @@ mod tests {
             kind,
             matcher: kind.compile(value).unwrap(),
             error: None,
+        }
+    }
+
+    #[test]
+    fn rule_groups_keep_focused_inputs_and_remove_buttons_inside_the_scroll_viewport() {
+        for (font_size, scale, width) in [(14., 1., 283.), (20., 1.25, 238.), (21., 1.5, 251.)] {
+            let ctx = egui::Context::default();
+            crate::setup_custom_fonts(&ctx);
+            ctx.global_style_mut(|style| {
+                style.spacing.scroll = controls::scroll_style();
+                for text_style in [egui::TextStyle::Body, egui::TextStyle::Button] {
+                    style.text_styles.get_mut(&text_style).unwrap().size = font_size;
+                }
+            });
+            let t = ThemeConfig::default();
+            let mut filters = TerminalFilters {
+                rules: (1..=7)
+                    .map(|id| Rule {
+                        id,
+                        exclude: false,
+                        pattern: pattern(MatchKind::Text, &format!("Rule {id}")),
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            let mut render = |events| {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 370.),
+                    )),
+                    events,
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .get_mut(&egui::ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(scale);
+                let mut viewport = egui::Rect::NOTHING;
+                let mut frame = ctx.run_ui(input, |ui| {
+                    viewport = controls::scroll_area(egui::ScrollArea::vertical())
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| filters.show(ui, &t))
+                        .inner_rect;
+                });
+                frame.textures_delta.clear();
+                (frame, viewport)
+            };
+            let (frame, viewport) = render(vec![]);
+            let text = |value| {
+                frame
+                    .shapes
+                    .iter()
+                    .find_map(|item| match &item.shape {
+                        egui::Shape::Text(text) if text.galley.job.text == value => {
+                            Some(text.visual_bounding_rect())
+                        }
+                        _ => None,
+                    })
+                    .unwrap()
+            };
+            let first = text("Rule 1");
+            let second = text("Rule 2");
+            let rule_card_fill = t.title_bg_color.gamma_multiply(0.60);
+            let cards: Vec<_> = frame
+                .shapes
+                .iter()
+                .filter_map(|item| match &item.shape {
+                    egui::Shape::Rect(shape) if shape.fill == rule_card_fill => Some(shape.rect),
+                    _ => None,
+                })
+                .collect();
+            assert!(cards[0].contains_rect(first));
+            assert!(cards[1].contains_rect(second));
+            assert!(cards[1].top() - cards[0].bottom() >= 7.);
+            let remove = frame
+                .shapes
+                .iter()
+                .find_map(|item| match &item.shape {
+                    egui::Shape::Mesh(mesh) => {
+                        let bounds = mesh.calc_bounds();
+                        (cards[1].contains_rect(bounds)
+                            && bounds.center().x > cards[1].right() - 38.
+                            && (bounds.center().y - second.center().y).abs() < 3.)
+                            .then_some(bounds.center())
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            let pointer = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            render(vec![
+                egui::Event::PointerMoved(second.center()),
+                pointer(second.center(), true),
+            ]);
+            let (focused_frame, _) = render(vec![
+                pointer(second.center(), false),
+                egui::Event::Text("X".into()),
+            ]);
+            let focused = ctx.memory(|m| m.focused()).unwrap();
+            let edit = ctx.read_response(focused).unwrap();
+            assert!(viewport.contains_rect(edit.rect.expand(1.)));
+            assert!(edit.rect.right() + 4. < remove.x - controls::TOOL_SIZE / 2.);
+            let outline = focused_frame
+                .shapes
+                .iter()
+                .find_map(|item| match &item.shape {
+                    egui::Shape::Rect(outline)
+                        if outline.stroke.color == t.logo_color
+                            && outline.rect.contains(edit.rect.center()) =>
+                    {
+                        assert!(item
+                            .clip_rect
+                            .contains_rect(outline.rect.expand(0.5 / scale)));
+                        Some(outline.rect)
+                    }
+                    _ => None,
+                })
+                .expect("focused input outline");
+            assert!(outline.right() > edit.rect.right() - 1.5);
+            let scroll_pointer = egui::pos2(viewport.right() - 2., viewport.center().y);
+            let (_, hover_viewport) = render(vec![egui::Event::PointerMoved(scroll_pointer)]);
+            assert_eq!(viewport, hover_viewport);
+            assert_eq!(ctx.read_response(focused).unwrap().rect, edit.rect);
+            render(vec![
+                egui::Event::PointerMoved(remove),
+                pointer(remove, true),
+            ]);
+            render(vec![pointer(remove, false)]);
+            assert_eq!(filters.rules.len(), 6);
+            assert_eq!(filters.rules[0].id, 1);
+            assert_eq!(filters.rules[1].id, 3);
         }
     }
 
@@ -731,14 +926,17 @@ mod tests {
             search: pattern(MatchKind::Text, "42"),
             rules: vec![
                 Rule {
+                    id: 1,
                     exclude: false,
                     pattern: pattern(MatchKind::Regex, "温度|sent"),
                 },
                 Rule {
+                    id: 2,
                     exclude: true,
                     pattern: pattern(MatchKind::Text, "无效"),
                 },
                 Rule {
+                    id: 3,
                     exclude: true,
                     pattern: pattern(MatchKind::Text, ">>>"),
                 },
@@ -779,6 +977,7 @@ mod tests {
                 let mut filters = TerminalFilters {
                     search: pattern(kind, value),
                     rules: vec![Rule {
+                        id: 1,
                         exclude: false,
                         pattern: pattern(kind, value),
                     }],
@@ -869,9 +1068,9 @@ mod tests {
         for mode in [DisplayMode::Ascii, DisplayMode::Hex] {
             let lines = log_lines(&packets, mode, false);
             let mut filters = TerminalFilters {
-                open: true,
                 search: pattern(MatchKind::Regex, "^$"),
                 rules: vec![Rule {
+                    id: 1,
                     exclude: false,
                     pattern: pattern(MatchKind::Regex, "^$"),
                 }],
@@ -882,7 +1081,7 @@ mod tests {
             filters.refresh(&lines);
             assert_eq!(filters.visible, [0]);
             assert_eq!(filters.hits.len(), 1);
-            assert_eq!(filters.take_jump().unwrap().bytes, 0..0);
+            assert_eq!(filters.take_jump(true).unwrap().bytes, 0..0);
             assert_eq!(lines[0].display_range(0..0), Some(0..0));
         }
     }
@@ -911,6 +1110,46 @@ mod tests {
     }
 
     #[test]
+    fn search_box_navigates_forward_and_backward_without_losing_focus() {
+        let ctx = egui::Context::default();
+        let theme = ThemeConfig::default();
+        let packets = [Packet::data(
+            chrono::Local::now(),
+            b"abc abc abc".to_vec(),
+            false,
+        )];
+        let lines = log_lines(&packets, DisplayMode::Ascii, false);
+        let mut filters = TerminalFilters::default();
+        filters.set_test_search("abc");
+        filters.refresh(&lines);
+        filters.focus_search();
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| filters.show(ui, &theme));
+        frame.textures_delta.clear();
+        for (modifiers, expected) in [
+            (egui::Modifiers::NONE, 1),
+            (egui::Modifiers::SHIFT, 0),
+            (egui::Modifiers::SHIFT, 2),
+        ] {
+            let input = egui::RawInput {
+                events: vec![
+                    egui::Event::ModifiersChanged(modifiers),
+                    egui::Event::Key {
+                        key: egui::Key::Enter,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                    },
+                ],
+                ..Default::default()
+            };
+            let mut frame = ctx.run_ui(input, |ui| filters.show(ui, &theme));
+            frame.textures_delta.clear();
+            assert_eq!(filters.selected, Some(expected));
+        }
+    }
+
+    #[test]
     fn first_live_match_jumps_only_while_the_panel_is_open() {
         let time = chrono::Local::now();
         let packets = [
@@ -921,18 +1160,18 @@ mod tests {
         filters.set_test_search("found");
         let lines = log_lines(&packets, DisplayMode::Ascii, false);
         filters.refresh(&lines[..1]);
-        assert!(filters.take_jump().is_none());
+        assert!(filters.take_jump(true).is_none());
         filters.invalidate();
         filters.refresh(&lines);
-        assert_eq!(filters.take_jump().unwrap().row, 1);
+        assert_eq!(filters.take_jump(true).unwrap().row, 1);
 
         filters.set_test_search("found");
         filters.refresh(&lines[..1]);
-        filters.open = false;
         filters.invalidate();
         filters.refresh(&lines);
         assert!(filters.has_search_hits());
-        assert!(filters.take_jump().is_none());
+        assert!(filters.take_jump(false).is_none());
+        assert!(filters.take_jump(true).is_none());
     }
 
     #[test]
@@ -947,15 +1186,16 @@ mod tests {
         filters.set_test_search("match");
         filters.refresh(&lines);
         filters.navigate(true);
-        assert_eq!(filters.take_jump().unwrap().row, 1);
+        assert_eq!(filters.take_jump(true).unwrap().row, 1);
         filters.rules.push(Rule {
+            id: 1,
             exclude: true,
             pattern: pattern(MatchKind::Text, "one"),
         });
         filters.invalidate();
         filters.refresh(&lines);
         assert_eq!(filters.selected, Some(0));
-        let jump = filters.take_jump().unwrap();
+        let jump = filters.take_jump(true).unwrap();
         assert_eq!(jump.row, 0);
         assert_eq!(lines[filters.visible[jump.row]].text, "match two");
     }
@@ -970,10 +1210,10 @@ mod tests {
         let mut filters = TerminalFilters::default();
         filters.set_test_search("target");
         filters.refresh(&log_lines(&packets, DisplayMode::Ascii, false));
-        assert_eq!(filters.take_jump().unwrap().row, 0);
+        assert_eq!(filters.take_jump(true).unwrap().row, 0);
         filters.invalidate();
         filters.refresh(&log_lines(&packets, DisplayMode::Hex, false));
-        let jump = filters.take_jump().unwrap();
+        let jump = filters.take_jump(true).unwrap();
         assert_eq!(jump.row, 0);
         assert_eq!(jump.bytes, 7..13);
     }

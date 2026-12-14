@@ -1,6 +1,41 @@
 use super::icons::Icon;
 use crate::core::theme::ThemeConfig;
-use egui::{pos2, vec2, Align2, Color32, FontId, Rect, Response, Sense, Stroke, StrokeKind, Ui};
+use egui::emath::GuiRounding as _;
+use egui::{
+    pos2, vec2, Align, Align2, Color32, FontId, Painter, Rect, Response, RichText, ScrollArea,
+    Sense, Stroke, StrokeKind, TextStyle, Ui,
+};
+
+pub const SCROLL_INSET: i8 = 8;
+pub const COMPACT_SELECT_WIDTH: f32 = 80.;
+pub const SWITCH_ROW_HEIGHT: f32 = 24.;
+const FIELD_PADDING: egui::Margin = egui::Margin::symmetric(9, 6);
+
+pub fn body_font(t: &ThemeConfig) -> FontId {
+    FontId::proportional(t.body_font_size as f32)
+}
+
+fn secondary_font(t: &ThemeConfig) -> FontId {
+    FontId::proportional(t.body_font_size.saturating_sub(1).max(1) as f32)
+}
+
+fn heading_font(t: &ThemeConfig) -> FontId {
+    FontId::proportional(t.heading_font_size as f32)
+}
+
+pub fn title(t: &ThemeConfig, text: impl Into<String>) -> RichText {
+    RichText::new(text)
+        .font(heading_font(t))
+        .color(t.text_color)
+}
+
+pub fn secondary(t: &ThemeConfig, text: impl Into<String>) -> RichText {
+    RichText::new(text).font(secondary_font(t)).color(muted(t))
+}
+
+pub fn field_label(t: &ThemeConfig, text: impl Into<String>) -> RichText {
+    RichText::new(text).font(body_font(t)).color(muted(t))
+}
 
 pub fn muted(t: &ThemeConfig) -> Color32 {
     t.text_color.gamma_multiply(0.64)
@@ -8,6 +43,82 @@ pub fn muted(t: &ThemeConfig) -> Color32 {
 
 pub fn line(t: &ThemeConfig) -> Stroke {
     Stroke::new(1.0, t.text_color.gamma_multiply(0.10))
+}
+
+pub fn apply_theme(ui: &mut Ui, t: &ThemeConfig) {
+    let ctx = ui.ctx().clone();
+    let height = field_height(ui, t);
+    let mut visuals = if t.is_dark {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+    visuals.panel_fill = Color32::TRANSPARENT;
+    let rounding = egui::CornerRadius::same(t.ui_rounding);
+    for widget in [
+        &mut visuals.widgets.noninteractive,
+        &mut visuals.widgets.inactive,
+        &mut visuals.widgets.hovered,
+        &mut visuals.widgets.active,
+        &mut visuals.widgets.open,
+    ] {
+        widget.corner_radius = rounding;
+        widget.expansion = 0.;
+    }
+    visuals.window_corner_radius = egui::CornerRadius::same(t.panel_radius());
+    visuals.menu_corner_radius = rounding;
+    visuals.window_fill = t.title_bg_color;
+    visuals.window_stroke = line(t);
+    visuals.extreme_bg_color = t.widget_bg_color;
+    visuals.widgets.inactive.bg_fill = t.widget_bg_color;
+    visuals.widgets.inactive.weak_bg_fill = t.widget_bg_color;
+    visuals.widgets.inactive.bg_stroke = line(t);
+    visuals.widgets.noninteractive.bg_stroke = line(t);
+    visuals.selection.bg_fill = t.logo_color;
+    visuals.selection.stroke.color = Color32::WHITE;
+    visuals.hyperlink_color = t.logo_color;
+    visuals.override_text_color = Some(t.text_color);
+    visuals.weak_text_color = Some(muted(t));
+    ctx.global_style_mut(|style| {
+        style.visuals = visuals;
+        style.spacing.scroll = scroll_style();
+        style.spacing.interact_size.y = height;
+        style.spacing.item_spacing = vec2(8., 6.);
+        style.spacing.button_padding = FIELD_PADDING.left_top();
+        style.text_styles.extend([
+            (TextStyle::Heading, heading_font(t)),
+            (TextStyle::Body, body_font(t)),
+            (TextStyle::Button, body_font(t)),
+            (TextStyle::Small, secondary_font(t)),
+            (
+                TextStyle::Monospace,
+                FontId::monospace(t.body_font_size as f32),
+            ),
+        ]);
+    });
+    ui.set_style(ctx.global_style());
+}
+
+pub fn scroll_area(area: ScrollArea) -> ScrollArea {
+    area.scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+        .content_margin(egui::Margin::symmetric(SCROLL_INSET, 3))
+}
+
+pub fn scroll_style() -> egui::style::ScrollStyle {
+    egui::style::ScrollStyle {
+        bar_width: 5.,
+        floating_width: 4.,
+        content_margin: egui::Margin::symmetric(SCROLL_INSET, 3),
+        active_background_opacity: 0.,
+        interact_background_opacity: 0.,
+        active_handle_opacity: 0.38,
+        interact_handle_opacity: 0.55,
+        fade: egui::style::ScrollFadeStyle {
+            strength: 0.,
+            ..Default::default()
+        },
+        ..egui::style::ScrollStyle::floating()
+    }
 }
 
 pub fn card(ui: &Ui, t: &ThemeConfig, rect: Rect) {
@@ -22,18 +133,62 @@ pub fn card(ui: &Ui, t: &ThemeConfig, rect: Rect) {
 
 pub fn singleline<'a>(
     text: &'a mut String,
-    font: FontId,
+    t: &ThemeConfig,
     hint: Option<&str>,
 ) -> egui::TextEdit<'a> {
     // The default egui theme overrides TextEdit's single-line alignment with top alignment.
+    let font = body_font(t);
     let edit = egui::TextEdit::singleline(text)
         .align(Align2::LEFT_CENTER)
+        .text_color(t.text_color)
         .font(font.clone());
     if let Some(hint) = hint {
         edit.hint_text(egui::RichText::new(hint).font(font))
     } else {
         edit
     }
+}
+
+pub fn multiline<'a>(text: &'a mut String, t: &ThemeConfig, hint: &str) -> egui::TextEdit<'a> {
+    let font = body_font(t);
+    egui::TextEdit::multiline(text)
+        .text_color(t.text_color)
+        .font(font.clone())
+        .hint_text(RichText::new(hint).font(font))
+}
+
+pub fn field(ui: &mut Ui, t: &ThemeConfig, edit: egui::TextEdit<'_>) -> Response {
+    let response = ui.add(
+        edit.desired_width(ui.available_width())
+            .min_size(vec2(0., field_height(ui, t)))
+            .frame(
+                egui::Frame::NONE
+                    .fill(t.widget_bg_color)
+                    .stroke(line(t))
+                    .inner_margin(FIELD_PADDING - egui::Margin::same(1))
+                    .corner_radius(t.ui_rounding),
+            ),
+    );
+    if response.has_focus() {
+        let dpi = ui.pixels_per_point();
+        // Keep the focus stroke in the field even when logical coordinates land
+        // between physical pixels or the field touches a column boundary.
+        let outline = response.rect.round_to_pixels(dpi).shrink(0.5 / dpi);
+        ui.painter().rect_stroke(
+            outline,
+            t.control_radius(outline.size()),
+            Stroke::new(1., t.logo_color),
+            StrokeKind::Inside,
+        );
+    }
+    response
+}
+
+pub fn field_height(ui: &Ui, t: &ThemeConfig) -> f32 {
+    let row = ui.fonts_mut(|fonts| fonts.row_height(&body_font(t)));
+    (row + ui.spacing().extra_text_line_spacing + FIELD_PADDING.sum().y)
+        .ceil()
+        .max(30.)
 }
 
 pub fn modal(id: egui::Id, t: &ThemeConfig) -> egui::Modal {
@@ -56,6 +211,8 @@ pub fn modal(id: egui::Id, t: &ThemeConfig) -> egui::Modal {
         )
 }
 
+pub const TOOL_SIZE: f32 = 27.;
+
 pub fn tool(
     ui: &mut Ui,
     t: &ThemeConfig,
@@ -63,7 +220,31 @@ pub fn tool(
     hint: &str,
     selected: Option<bool>,
 ) -> Response {
-    let (r, response) = ui.allocate_exact_size(vec2(27., 27.), Sense::click());
+    let (r, response) = ui.allocate_exact_size(egui::Vec2::splat(TOOL_SIZE), Sense::click());
+    paint_tool(ui, t, r, glyph, hint, selected, response)
+}
+
+pub fn tool_at(
+    ui: &Ui,
+    t: &ThemeConfig,
+    r: Rect,
+    glyph: Icon,
+    hint: &str,
+    selected: Option<bool>,
+) -> Response {
+    let response = ui.interact(r, ui.scope_id().with((glyph, hint)), Sense::click());
+    paint_tool(ui, t, r, glyph, hint, selected, response)
+}
+
+fn paint_tool(
+    ui: &Ui,
+    t: &ThemeConfig,
+    r: Rect,
+    glyph: Icon,
+    hint: &str,
+    selected: Option<bool>,
+    response: Response,
+) -> Response {
     response.widget_info(|| match selected {
         Some(active) => {
             egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), active, hint)
@@ -94,6 +275,49 @@ pub fn tool(
         .on_hover_text(hint)
 }
 
+pub fn sidebar_add(ui: &mut Ui, t: &ThemeConfig, label: &str, enabled: bool) -> Response {
+    let button = egui::Button::new(
+        egui::RichText::new(format!("＋ {label}"))
+            .strong()
+            .color(t.logo_color),
+    )
+    .fill(t.logo_color.gamma_multiply(0.09));
+    ui.add_enabled_ui(enabled, |ui| {
+        ui.add_sized([ui.available_width(), 34.], button)
+    })
+    .inner
+}
+
+pub fn paint_centered_text(
+    painter: &Painter,
+    anchor: egui::Pos2,
+    align: Align,
+    galley: std::sync::Arc<egui::Galley>,
+    color: Color32,
+) {
+    let x = align
+        .align_size_within_range(galley.size().x, anchor.x..=anchor.x)
+        .min;
+    let pos = pos2(x, anchor.y - galley.mesh_bounds.center().y);
+    painter.galley(
+        pos.round_to_pixels(painter.pixels_per_point()),
+        galley,
+        color,
+    );
+}
+
+pub fn centered_label(
+    painter: &Painter,
+    anchor: egui::Pos2,
+    align: Align,
+    label: impl Into<String>,
+    font: FontId,
+    color: Color32,
+) {
+    let galley = painter.layout_no_wrap(label.into(), font, color);
+    paint_centered_text(painter, anchor, align, galley, color);
+}
+
 pub fn segments(
     ui: &mut Ui,
     t: &ThemeConfig,
@@ -101,7 +325,7 @@ pub fn segments(
     selected: Option<usize>,
     width: f32,
 ) -> Option<usize> {
-    let (r, _) = ui.allocate_exact_size(vec2(width, 28.), Sense::hover());
+    let (r, _) = ui.allocate_exact_size(vec2(width, field_height(ui, t)), Sense::hover());
     let radius = t.control_radius(r.size());
     ui.painter().rect_filled(r, radius, t.widget_bg_color);
     let inset = 2;
@@ -146,11 +370,12 @@ pub fn segments(
         } else {
             muted(t)
         };
-        ui.painter().text(
+        centered_label(
+            ui.painter(),
             item.center(),
-            Align2::CENTER_CENTER,
+            Align::Center,
             *label,
-            FontId::proportional(13.),
+            body_font(t),
             color,
         );
         if resp.clicked() {
@@ -161,18 +386,31 @@ pub fn segments(
 }
 
 pub fn heading(ui: &mut Ui, t: &ThemeConfig, glyph: Icon, label: &str) {
-    let compact = ui.available_width() < 140.;
-    let (r, _) = ui.allocate_exact_size(vec2(20., 20.), Sense::hover());
-    glyph.paint(ui.painter(), r.center(), 19., t.logo_color);
-    ui.label(
-        egui::RichText::new(label)
-            .strong()
-            .size(if compact {
-                14.
-            } else {
-                t.heading_font_size as f32
-            })
-            .color(t.text_color),
+    let galley = egui::WidgetText::from(title(t, label)).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Heading,
+    );
+    let (r, response) = ui.allocate_exact_size(
+        vec2(26. + galley.size().x, galley.size().y.max(20.)),
+        Sense::hover(),
+    );
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), &galley.job.text)
+    });
+    glyph.paint(
+        ui.painter(),
+        r.left_center() + vec2(10., 0.),
+        19.,
+        t.logo_color,
+    );
+    paint_centered_text(
+        ui.painter(),
+        r.left_center() + vec2(26., 0.),
+        Align::Min,
+        galley,
+        t.text_color,
     );
 }
 
@@ -194,11 +432,11 @@ pub fn status(ui: &Ui, t: &ThemeConfig, r: Rect, hint: &str, cpu: f32, mem: u64)
     painter.circle_filled(pos2(r.left() + 16., cy), 3.7, color);
 
     let color = muted(t);
-    let font = FontId::proportional(13.);
+    let font = secondary_font(t);
     let status = painter.layout_no_wrap(hint.into(), font.clone(), color);
-    let status_pos = pos2(r.left() + 28., cy - status.size().y / 2.);
-    let status_right = status_pos.x + status.size().x;
-    painter.galley(status_pos, status, color);
+    let status_x = r.left() + 28.;
+    let status_right = status_x + status.size().x;
+    paint_centered_text(painter, pos2(status_x, cy), Align::Min, status, color);
 
     let mut right = r.right() - 14.;
     for (glyph, label) in [
@@ -211,29 +449,31 @@ pub fn status(ui: &Ui, t: &ThemeConfig, r: Rect, hint: &str, cpu: f32, mem: u64)
             break;
         }
         glyph.paint(painter, pos2(left + 9., cy), 16., color);
-        let pos = pos2(left + 23., cy - text.size().y / 2.);
-        painter.galley(pos, text, color);
+        paint_centered_text(painter, pos2(left + 23., cy), Align::Min, text, color);
         right = left - 18.;
     }
 }
 
 /// 固定宽度的原生样式开关，支持鼠标及键盘切换。
-pub fn switch(ui: &mut Ui, t: &ThemeConfig, label: &str, value: &mut bool) -> Response {
-    let font = FontId::proportional(13.);
-    let galley = ui.painter().layout_no_wrap(label.into(), font, muted(t));
-    let w = if ui.layout().is_vertical() {
-        ui.available_width().max(galley.size().x + 39.)
-    } else {
-        galley.size().x + 39.
-    };
-    let (r, response) = ui.allocate_exact_size(vec2(w, 24.), Sense::click());
-    let response = switch_response(ui, t, r, response, label, value);
-    ui.painter().galley(
-        pos2(r.left(), r.center().y - galley.size().y / 2.),
-        galley,
-        muted(t),
+pub fn switch(ui: &mut Ui, t: &ThemeConfig, width: f32, label: &str, value: &mut bool) -> Response {
+    let galley = egui::WidgetText::from(field_label(t, label)).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        (width - 39.).max(0.),
+        TextStyle::Body,
     );
-    response
+    let (r, response) = ui.allocate_exact_size(
+        vec2(width, galley.size().y.max(SWITCH_ROW_HEIGHT)),
+        Sense::click(),
+    );
+    let response = switch_response(ui, t, r, response, label, value);
+    let elided = galley.elided;
+    paint_centered_text(ui.painter(), r.left_center(), Align::Min, galley, muted(t));
+    if elided {
+        response.on_hover_text(label)
+    } else {
+        response
+    }
 }
 
 pub fn switch_in_rect(
@@ -270,13 +510,9 @@ fn switch_response(
         .rect_filled(track, 9, t.text_color.gamma_multiply(0.18));
     ui.painter()
         .rect_filled(track, 9, t.logo_color.gamma_multiply(a));
-    if response.has_focus() && !response.hovered() {
-        ui.painter().rect_stroke(
-            track.expand(2.),
-            11,
-            Stroke::new(1., t.logo_color),
-            StrokeKind::Outside,
-        );
+    if response.has_focus() {
+        ui.painter()
+            .rect_stroke(track, 9, Stroke::new(1., t.logo_color), StrokeKind::Inside);
     }
     ui.painter()
         .circle_filled(center + vec2(12. * a - 6., 0.), 7., Color32::WHITE);
@@ -295,4 +531,117 @@ pub fn chevron(ui: &Ui, r: Rect, v: &egui::style::WidgetVisuals, open: bool) {
         22.,
         v.fg_stroke.color.gamma_multiply(0.74),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn input_and_selection_controls_share_the_serial_field_height() {
+        for (body_font_size, pixels_per_point) in [(14, 1.), (20, 1.25)] {
+            let ctx = egui::Context::default();
+            crate::setup_custom_fonts(&ctx);
+            let theme = ThemeConfig {
+                body_font_size,
+                ..Default::default()
+            };
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(320., 360.))),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(pixels_per_point);
+            let mut output = ctx.run_ui(input, |ui| {
+                apply_theme(ui, &theme);
+                let serial = egui::ComboBox::from_id_salt("serial")
+                    .width(COMPACT_SELECT_WIDTH)
+                    .selected_text("COM7")
+                    .icon(chevron)
+                    .show_ui(ui, |_| ())
+                    .response;
+                let mut baud_rate = "115200".to_owned();
+                let mut name = String::new();
+                let mut interval = 1000;
+                let speed = ui.add(singleline(&mut baud_rate, &theme, None));
+                let name = field(ui, &theme, singleline(&mut name, &theme, Some("名称")));
+                let interval = ui.add(egui::DragValue::new(&mut interval).suffix(" ms"));
+                for response in [serial, speed, name, interval] {
+                    assert!(
+                        (response.rect.height() - field_height(ui, &theme)).abs() < 1.,
+                        "{:?}, body font {body_font_size}, DPI scale {pixels_per_point}",
+                        response.rect,
+                    );
+                }
+            });
+            output.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn floating_scroll_thumb_needs_overflow_and_leaves_content_bounds_unchanged() {
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|style| style.spacing.scroll = scroll_style());
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(240., 180.));
+        let mut time = 0.;
+        let mut render = |height, hover| {
+            time += 0.08;
+            let mut bounds = Rect::NOTHING;
+            let mut frame = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![egui::Event::PointerMoved(if hover {
+                        pos2(210., 110.)
+                    } else {
+                        pos2(250., 190.)
+                    })],
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ui| {
+                    let output = scroll_area(ScrollArea::vertical())
+                        .max_height(140.)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let (rect, _) = ui.allocate_exact_size(
+                                vec2(ui.available_width(), height),
+                                Sense::hover(),
+                            );
+                            bounds = rect;
+                        });
+                    assert!(output.inner_rect.right() - bounds.right() >= f32::from(SCROLL_INSET));
+                },
+            );
+            frame.textures_delta.clear();
+            let thumb = frame.shapes.iter().any(|item| match &item.shape {
+                egui::Shape::Rect(r) => {
+                    r.fill.a() > 0
+                        && (3. ..=5.).contains(&r.rect.width())
+                        && r.rect.height() >= 12.
+                        && r.rect.left() > bounds.right()
+                }
+                _ => false,
+            });
+            (bounds.x_range(), thumb)
+        };
+        let (available, no_thumb) = render(30., false);
+        assert!(!no_thumb);
+        for _ in 0..8 {
+            assert_eq!(render(30., true), (available, false));
+        }
+        for _ in 0..8 {
+            assert_eq!(render(500., false).0, available);
+        }
+        assert_eq!(render(500., false), (available, false));
+        let mut thumb_seen = false;
+        for _ in 0..8 {
+            let (viewport, visible) = render(500., true);
+            assert_eq!(viewport, available);
+            thumb_seen |= visible;
+        }
+        assert!(thumb_seen);
+    }
 }

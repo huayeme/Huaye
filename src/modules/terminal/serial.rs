@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 pub(super) const COMMAND_QUEUE_CAPACITY: usize = 100;
 pub(super) const DISPLAY_QUEUE_CAPACITY: usize = 100;
+pub(super) type TimedId = u64;
 
 pub(super) enum BackgroundCommand {
     Send { bytes: Vec<u8>, editor: bool },
@@ -33,6 +34,8 @@ pub(super) enum BackgroundEvent {
     },
     EditorDrained,
     TimedFinished {
+        id: TimedId,
+        run: Arc<TimedProgress>,
         sent: u64,
         stopped: bool,
     },
@@ -40,11 +43,31 @@ pub(super) enum BackgroundEvent {
 
 #[derive(Default)]
 pub(super) struct TimedProgress {
-    pub(super) stop_requested: AtomicBool,
-    pub(super) sent: AtomicU64,
+    running: AtomicBool,
+    stop_requested: AtomicBool,
+    sent: AtomicU64,
+}
+
+impl TimedProgress {
+    pub(super) fn stop(&self) {
+        self.stop_requested.store(true, Ordering::Relaxed);
+    }
+
+    pub(super) fn is_stopping(&self) -> bool {
+        self.stop_requested.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn is_running(&self) -> bool {
+        self.running.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn sent(&self) -> u64 {
+        self.sent.load(Ordering::Relaxed)
+    }
 }
 
 pub(super) struct TimedSend {
+    id: TimedId,
     bytes: Arc<Vec<u8>>,
     interval: Duration,
     count: u32,
@@ -54,12 +77,14 @@ pub(super) struct TimedSend {
 
 impl TimedSend {
     pub(super) fn new(
+        id: TimedId,
         bytes: Vec<u8>,
         interval: Duration,
         count: u32,
         progress: Arc<TimedProgress>,
     ) -> Self {
         Self {
+            id,
             bytes: Arc::new(bytes),
             interval,
             count,
@@ -69,21 +94,41 @@ impl TimedSend {
     }
 
     fn outcome(&self) -> Option<BackgroundEvent> {
-        let stopped = self.stop_requested();
-        let sent = self.progress.sent.load(Ordering::Relaxed);
-        (stopped || (self.count != 0 && sent >= u64::from(self.count)))
-            .then_some(BackgroundEvent::TimedFinished { sent, stopped })
+        let sent = self.progress.sent();
+        let completed = self.count != 0 && sent >= u64::from(self.count);
+        (completed || self.progress.is_stopping()).then(|| BackgroundEvent::TimedFinished {
+            id: self.id,
+            run: Arc::clone(&self.progress),
+            sent,
+            stopped: !completed,
+        })
     }
 
-    fn stop_requested(&self) -> bool {
-        self.progress.stop_requested.load(Ordering::Relaxed)
-    }
-
-    fn drained(&mut self) {
+    fn drained(&mut self, now: Instant) {
         self.progress.sent.fetch_add(1, Ordering::Relaxed);
-        // Keep one write in flight and leave a full interval after it drains.
-        self.next = Instant::now() + self.interval;
+        // Missed intervals never become queued writes.
+        self.next = now + self.interval;
     }
+}
+
+fn due_task(tasks: &[TimedSend], now: Instant) -> Option<&TimedSend> {
+    tasks
+        .iter()
+        .filter(|task| task.next <= now && !task.progress.is_stopping())
+        .min_by_key(|task| task.next)
+}
+
+fn finish_timed(tasks: &mut Vec<TimedSend>, in_flight: Option<DrainTarget>, events: &EventSender) {
+    tasks.retain(|task| {
+        if in_flight == Some(DrainTarget::Timed(task.id)) {
+            return true;
+        }
+        if let Some(outcome) = task.outcome() {
+            events.control(outcome);
+            return false;
+        }
+        true
+    });
 }
 
 #[derive(Default)]
@@ -139,8 +184,8 @@ impl EventSender {
     }
 
     pub(super) fn control(&self, event: BackgroundEvent) -> bool {
-        // The UI consumes each editor or timed completion before starting another
-        // of its kind. Control events stay ordered with data and use no display slot.
+        // The UI consumes each editor or task completion before starting it again.
+        // Control events stay ordered with data and use no display slot.
         debug_assert!(matches!(
             event,
             BackgroundEvent::Opened(_)
@@ -348,7 +393,20 @@ impl PendingWrite {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DrainTarget {
     Editor,
-    Timed,
+    Timed(TimedId),
+}
+
+fn write_drained(target: DrainTarget, tasks: &mut [TimedSend], events: &EventSender) -> bool {
+    match target {
+        DrainTarget::Editor => events.control(BackgroundEvent::EditorDrained),
+        DrainTarget::Timed(id) => {
+            if let Some(task) = tasks.iter_mut().find(|task| task.id == id) {
+                task.drained(Instant::now());
+                events.ctx.request_repaint();
+            }
+            true
+        }
+    }
 }
 
 fn record_transfer(
@@ -410,7 +468,8 @@ fn communicate(
     let mut buffer = [0; 1024];
     let mut pending: Option<PendingWrite> = None;
     let mut awaiting_drain: Option<(DrainTarget, Instant)> = None;
-    let mut timed: Option<TimedSend> = None;
+    let mut timed = Vec::new();
+    let mut prefer_manual = true;
     let mut closing = None;
     let mut cancellation = None;
     loop {
@@ -423,10 +482,10 @@ fn communicate(
             let queued = commands.len();
             cancellation = match (interrupted, queued) {
                 (None, 0) => None,
-                (None, _) => Some(format!("已取消队列中尚未发送的 {queued} 条数据")),
+                (None, _) => Some(format!("已取消队列中尚未执行的 {queued} 项操作")),
                 (Some(interrupted), 0) => Some(format!("发送已取消，{interrupted}")),
                 (Some(interrupted), _) => Some(format!(
-                    "发送已取消，{interrupted}，队列中还有 {queued} 条未发送"
+                    "发送已取消，{interrupted}，队列中还有 {queued} 项操作未执行"
                 )),
             };
             closing = Some(Instant::now());
@@ -440,8 +499,9 @@ fn communicate(
         if let Some(closing) = closing {
             match port.output_queued() {
                 Ok(0) => {
-                    if matches!(awaiting_drain, Some((DrainTarget::Editor, _))) {
-                        events.control(BackgroundEvent::EditorDrained);
+                    if let Some((target, _)) = awaiting_drain {
+                        write_drained(target, &mut timed, events);
+                        finish_timed(&mut timed, None, events);
                     }
                     return cancellation;
                 }
@@ -460,22 +520,19 @@ fn communicate(
             continue;
         }
 
+        let in_flight = awaiting_drain
+            .map(|(target, _)| target)
+            .or_else(|| pending.as_ref().and_then(|write| write.drain));
+        finish_timed(&mut timed, in_flight, events);
+
         if let Some((target, accepted_at)) = awaiting_drain {
             match port.output_queued() {
                 Ok(0) => {
-                    match target {
-                        DrainTarget::Editor => {
-                            if !events.control(BackgroundEvent::EditorDrained) {
-                                return None;
-                            }
-                        }
-                        DrainTarget::Timed => {
-                            if let Some(plan) = timed.as_mut() {
-                                plan.drained();
-                            }
-                        }
+                    if !write_drained(target, &mut timed, events) {
+                        return None;
                     }
                     awaiting_drain = None;
+                    finish_timed(&mut timed, None, events);
                 }
                 Ok(queued) if accepted_at.elapsed() >= OUTPUT_STALL_TIMEOUT => {
                     return Some(format!("发送超时，串口还有 {queued} 字节未排空"));
@@ -491,46 +548,59 @@ fn communicate(
         }
 
         if pending.is_none() {
-            if let Some(outcome) = timed.as_ref().and_then(TimedSend::outcome) {
-                timed = None;
-                if !events.control(outcome) {
-                    return None;
-                }
-            }
-            match commands.try_recv() {
-                Ok(BackgroundCommand::Send { bytes, editor }) => {
-                    pending = Some(PendingWrite::new(
-                        Arc::new(bytes),
-                        editor.then_some(DrainTarget::Editor),
-                    ));
-                }
-                Ok(BackgroundCommand::StartTimed(plan)) => timed = Some(plan),
-                Err(_) => {
-                    if let Some(plan) = timed
-                        .as_ref()
-                        .filter(|plan| Instant::now() >= plan.next && !plan.stop_requested())
-                    {
+            let now = Instant::now();
+            // When both sources have work, alternate between the oldest due task and
+            // the FIFO command queue. Nothing adds repeated writes to that queue.
+            if prefer_manual || due_task(&timed, now).is_none() {
+                match commands.try_recv() {
+                    Ok(BackgroundCommand::Send { bytes, editor }) => {
                         pending = Some(PendingWrite::new(
-                            Arc::clone(&plan.bytes),
-                            Some(DrainTarget::Timed),
+                            Arc::new(bytes),
+                            editor.then_some(DrainTarget::Editor),
                         ));
+                        prefer_manual = false;
                     }
+                    Ok(BackgroundCommand::StartTimed(mut task)) => {
+                        if let Some(outcome) = task.outcome() {
+                            events.control(outcome);
+                        } else {
+                            task.next = now + task.interval;
+                            task.progress.running.store(true, Ordering::Relaxed);
+                            timed.push(task);
+                            events.ctx.request_repaint();
+                        }
+                        if due_task(&timed, now).is_none() {
+                            continue;
+                        }
+                    }
+                    Err(_) => {}
                 }
             }
-        }
-        if pending
-            .as_ref()
-            .is_some_and(|write| write.drain == Some(DrainTarget::Timed) && write.offset == 0)
-            && timed.as_ref().is_some_and(TimedSend::stop_requested)
-        {
-            pending = None;
-            continue;
+            if pending.is_none() {
+                if let Some(task) = due_task(&timed, now) {
+                    pending = Some(PendingWrite::new(
+                        Arc::clone(&task.bytes),
+                        Some(DrainTarget::Timed(task.id)),
+                    ));
+                    prefer_manual = true;
+                }
+            }
         }
         if let Some(write) = pending.as_mut() {
             let queued = match port.output_queued() {
                 Ok(queued) => queued,
                 Err(error) => return Some(format!("无法查询串口输出队列: {error}")),
             };
+            if let Some(DrainTarget::Timed(id)) = write.drain {
+                if write.offset == 0
+                    && timed
+                        .iter()
+                        .any(|task| task.id == id && task.progress.is_stopping())
+                {
+                    pending = None;
+                    continue;
+                }
+            }
             if queued < output_window {
                 let size = write_chunk.min((output_window - queued) as usize);
                 let end = (write.offset + size).min(write.bytes.len());
@@ -620,6 +690,147 @@ fn serve_port(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tasks_keep_separate_deadlines_and_skip_missed_intervals() {
+        let now = Instant::now();
+        let mut tasks: Vec<_> = [(1, 1000), (2, 500), (3, 200)]
+            .into_iter()
+            .map(|(id, milliseconds)| {
+                let interval = Duration::from_millis(milliseconds);
+                let mut task = TimedSend::new(id, vec![id as u8], interval, 0, Arc::default());
+                task.next = now + interval;
+                task
+            })
+            .collect();
+        let at = |elapsed| now + Duration::from_millis(elapsed);
+        assert!(due_task(&tasks, at(199)).is_none());
+        for (elapsed, id) in [(200, 3), (400, 3), (500, 2), (600, 3), (800, 3)] {
+            let due = due_task(&tasks, at(elapsed)).unwrap().id;
+            assert_eq!(due, id);
+            tasks
+                .iter_mut()
+                .find(|task| task.id == due)
+                .unwrap()
+                .drained(at(elapsed));
+        }
+        // All three share the same deadline. A blocked link services each once,
+        // then every task waits for its own interval again.
+        for id in [1, 2, 3] {
+            let due = due_task(&tasks, at(3000)).unwrap().id;
+            assert_eq!(due, id);
+            tasks
+                .iter_mut()
+                .find(|task| task.id == due)
+                .unwrap()
+                .drained(at(3000));
+        }
+        assert!(due_task(&tasks, at(3199)).is_none());
+        assert_eq!(due_task(&tasks, at(3200)).unwrap().id, 3);
+        assert_eq!(tasks[0].progress.sent(), 1);
+        assert_eq!(tasks[1].progress.sent(), 2);
+        assert_eq!(tasks[2].progress.sent(), 5);
+    }
+
+    #[test]
+    fn stopping_one_task_finishes_its_partial_write_and_preserves_other_work() {
+        struct Port<'a> {
+            writes: Vec<u8>,
+            a: &'a TimedProgress,
+            b: &'a TimedProgress,
+            close: &'a AtomicBool,
+            timeout: Instant,
+        }
+        impl Read for Port<'_> {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Ok(0)
+            }
+        }
+        impl Write for Port<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.writes.push(bytes[0]);
+                if self.writes == b"A" {
+                    self.a.stop();
+                }
+                Ok(1)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl SerialIo for Port<'_> {
+            fn input_ready(&self) -> io::Result<usize> {
+                if self.b.sent() == 3 && self.writes.ends_with(b"M2") {
+                    self.close.store(true, Ordering::Relaxed);
+                }
+                if Instant::now() >= self.timeout {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                Ok(0)
+            }
+            fn output_queued(&self) -> io::Result<u32> {
+                Ok(0)
+            }
+        }
+
+        let (tx, rx) = flume::bounded(5);
+        let a = Arc::new(TimedProgress::default());
+        let b = Arc::new(TimedProgress::default());
+        let c = Arc::new(TimedProgress::default());
+        c.stop();
+        for (id, bytes, count, progress) in
+            [(1, b"AAA", 0, &a), (2, b"BBB", 3, &b), (3, b"CCC", 0, &c)]
+        {
+            // Always-due plans exercise the scheduler under continuous contention.
+            assert!(tx
+                .try_send(BackgroundCommand::StartTimed(TimedSend::new(
+                    id,
+                    bytes.to_vec(),
+                    Duration::ZERO,
+                    count,
+                    progress.clone()
+                )))
+                .is_ok());
+        }
+        for (bytes, editor) in [(b"M1", false), (b"M2", true)] {
+            assert!(tx
+                .try_send(BackgroundCommand::Send {
+                    bytes: bytes.to_vec(),
+                    editor
+                })
+                .is_ok());
+        }
+        let close = AtomicBool::new(false);
+        let mut port = Port {
+            writes: Vec::new(),
+            a: &a,
+            b: &b,
+            close: &close,
+            timeout: Instant::now() + Duration::from_secs(2),
+        };
+        let (events, receiver) = event_channel(egui::Context::default());
+        assert_eq!(
+            communicate(&mut port, &rx, &events, &mut None, &close, 4),
+            None
+        );
+        assert_eq!(port.writes, b"AAABBBBBBM1BBBM2");
+        let (events, _) = receiver.take();
+        let results: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                BackgroundEvent::TimedFinished {
+                    id, sent, stopped, ..
+                } => Some((*id, *sent, *stopped)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results, [(1, 1, true), (3, 0, true), (2, 3, false)]);
+        assert!(matches!(
+            events.back(),
+            Some(BackgroundEvent::EditorDrained)
+        ));
+        assert!(!c.is_running());
+    }
 
     #[test]
     fn saturated_batch_keeps_control_events_between_display_gaps() {
@@ -819,15 +1030,15 @@ mod tests {
             }
         }
 
-        let directory = CaptureDirectory(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("target/capture-tests")
-                .join(format!(
-                    "serial-loopback-{}-{}",
-                    std::process::id(),
-                    Local::now().timestamp_nanos_opt().unwrap(),
-                )),
-        );
+        let capture_root = crate::core::program_directory()
+            .unwrap()
+            .join("test-data")
+            .join("captures");
+        let directory = CaptureDirectory(capture_root.join(format!(
+            "serial-loopback-{}-{}",
+            std::process::id(),
+            Local::now().timestamp_nanos_opt().unwrap(),
+        )));
         let (app_events, notices) = flume::unbounded();
         let capture = SerialCapture {
             preferences: CapturePreferences {

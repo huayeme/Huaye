@@ -15,26 +15,21 @@ fn main() -> Result<(), eframe::Error> {
     // _log_guard 必须存活到 main 结束，否则非阻塞日志写入器会被关闭
     let _log_guard = core::logger::init(event_tx);
 
-    // 1. 初始化 Tokio 运行时 (按架构要求)
-    let _rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .expect("Failed to create tokio runtime");
-    let _enter = _rt.enter();
-
     // 加载图标
-    let icon_data =
-        if let Ok(image) = image::load_from_memory(include_bytes!("static/app_icon.png")) {
-            let image = image.to_rgba8();
-            let (width, height) = image.dimensions();
-            Some(std::sync::Arc::new(egui::IconData {
-                rgba: image.into_raw(),
-                width,
-                height,
-            }))
-        } else {
-            None
-        };
+    let icon_data = if let Ok(image) = image::load_from_memory_with_format(
+        include_bytes!("static/app_icon.png"),
+        image::ImageFormat::Png,
+    ) {
+        let image = image.into_rgba8();
+        let (width, height) = image.dimensions();
+        Some(std::sync::Arc::new(egui::IconData {
+            rgba: image.into_raw(),
+            width,
+            height,
+        }))
+    } else {
+        None
+    };
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_decorations(false)
@@ -53,7 +48,7 @@ fn main() -> Result<(), eframe::Error> {
         viewport = viewport.with_icon(icon);
     }
 
-    // 2. 初始化 eframe 应用
+    // 初始化 eframe 应用
     let options = eframe::NativeOptions {
         viewport,
         persist_window: false,

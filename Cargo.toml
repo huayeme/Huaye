@@ -6,16 +6,15 @@ edition = "2021"
 [dependencies]
 # 保持原有的 OpenGL 渲染后端，避免默认启用 wgpu。
 eframe = { version = "0.38.0", default-features = false, features = [
-    "accesskit", "clipboard", "default_fonts", "glow", "links", "serde",
+    "accesskit", "clipboard", "default_fonts", "glow", "serde",
     "wayland", "web_screen_reader", "x11",
 ] }
 egui = { version = "0.38.0", features = ["monochrome_emoji_fonts"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
+image = { version = "0.25.10", default-features = false, features = ["png"] }
 resvg = { version = "0.51.0", default-features = false }
-flume = "0.12.0"
-tokio = { version = "1.54.2", features = ["full"] }
+flume = { version = "0.12.0", default-features = false }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 regex-automata = "0.4.19"
@@ -27,9 +26,19 @@ serialport = "4.10.1"
 
 [target.'cfg(windows)'.dependencies]
 winit = { version = "0.30.13", default-features = false }
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell_Common",
+] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
 
 [build-dependencies]
 winres = "0.1.12"
+
+# 保留 Comet 自身的完整调试信息，减少第三方依赖的调试体积。
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+strip = "symbols"

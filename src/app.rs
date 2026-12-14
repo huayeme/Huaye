@@ -1,4 +1,5 @@
 use crate::components::{
+    controls,
     decorations::{caption_button_rect, WindowButton},
     icons::Icon,
     three_panel::{SplitterLabels, ThreePanelLayout},
@@ -7,7 +8,10 @@ use crate::core::config::AppConfig;
 use crate::core::events::AppEvent;
 use crate::core::state::GlobalState;
 use crate::core::theme::*;
-use crate::modules::{settings::SettingsModule, terminal::Terminal};
+use crate::modules::{
+    settings::SettingsModule,
+    terminal::{Terminal, TITLE_COMPACT_WIDTH},
+};
 use eframe::egui;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -264,7 +268,11 @@ impl eframe::App for MyApp {
         let current_time = ctx.input(|i| i.time);
 
         self.terminal.handle_background_events(&self.event_tx);
-        self.settings.poll_theme(&self.event_tx);
+        if self.settings_open {
+            self.settings.poll_selection(&self.state, &self.event_tx);
+        } else {
+            self.settings.close();
+        }
 
         // 1. 处理通知消息过期
         self.toasts.retain(|t| {
@@ -335,7 +343,7 @@ impl eframe::App for MyApp {
         }
     }
 
-    fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, root: &mut egui::Ui, frame: &mut eframe::Frame) {
         if self.init_frames < 2 {
             return;
         }
@@ -351,53 +359,10 @@ impl eframe::App for MyApp {
         let current_render_opacity = lerp(theme.bg_opacity, 0.0, peek_factor);
         let ui_alpha_factor = 1.0 - peek_factor;
 
-        if &self.last_theme != theme {
-            let mut visuals = if theme.is_dark {
-                egui::Visuals::dark()
-            } else {
-                egui::Visuals::light()
-            };
-            visuals.panel_fill = egui::Color32::TRANSPARENT;
-
-            let theme_rounding = egui::CornerRadius::same(theme.ui_rounding);
-            visuals.widgets.noninteractive.corner_radius = theme_rounding;
-            visuals.widgets.inactive.corner_radius = theme_rounding;
-            visuals.widgets.hovered.corner_radius = theme_rounding;
-            visuals.widgets.active.corner_radius = theme_rounding;
-            visuals.widgets.open.corner_radius = theme_rounding;
-            visuals.window_corner_radius = egui::CornerRadius::same(theme.panel_radius());
-            visuals.menu_corner_radius = theme_rounding;
-            visuals.window_fill = theme.title_bg_color;
-            visuals.window_stroke = crate::components::controls::line(theme);
-
-            let widget_bg = theme.widget_bg_color;
-            visuals.extreme_bg_color = widget_bg;
-            visuals.widgets.inactive.bg_fill = widget_bg;
-            visuals.widgets.inactive.weak_bg_fill = widget_bg;
-            visuals.widgets.inactive.bg_stroke = crate::components::controls::line(theme);
-            visuals.widgets.noninteractive.bg_stroke = crate::components::controls::line(theme);
-            visuals.selection.bg_fill = theme.logo_color;
-            visuals.selection.stroke.color = egui::Color32::WHITE;
-            visuals.hyperlink_color = theme.logo_color;
-            visuals.override_text_color = Some(theme.text_color);
-            ctx.global_style_mut(|style| {
-                style.visuals = visuals;
-                style.spacing.scroll.foreground_color = false;
-                style.spacing.interact_size.y = 26.;
-                style.spacing.item_spacing = egui::vec2(8., 6.);
-                style.spacing.button_padding = egui::vec2(9., 5.);
-                for (name, size) in [
-                    (egui::TextStyle::Body, theme.body_font_size),
-                    (egui::TextStyle::Button, theme.body_font_size),
-                    (egui::TextStyle::Monospace, theme.body_font_size),
-                ] {
-                    if let Some(font) = style.text_styles.get_mut(&name) {
-                        font.size = size as f32;
-                    }
-                }
-            });
-            root.set_style(ctx.global_style());
-
+        if &self.last_theme != theme
+            || root.spacing().interact_size.y != controls::field_height(root, theme)
+        {
+            controls::apply_theme(root, theme);
             self.last_theme = theme.clone();
         }
 
@@ -637,29 +602,37 @@ impl eframe::App for MyApp {
                             (title_h_f32 * LOGO_OUTER_RATIO * TITLE_FONT_RATIO).round();
                         let text_start_x = logo_center.x + logo_outer_r + spacing_px;
 
-                        painter.text(
-                            egui::pos2(text_start_x, center_y),
-                            egui::Align2::LEFT_CENTER,
-                            "Comet",
-                            egui::FontId::proportional(dynamic_title_font_size),
-                            text_color,
-                        );
-
                         let btn_spacing = title_h_f32 * BTN_SPACING_RATIO;
                         let close_x = title_bar_rect.max.x - (title_h_f32 / 2.0);
                         let max_x = close_x - (base_btn_radius * 2.0 + btn_spacing);
                         let min_x = max_x - (base_btn_radius * 2.0 + btn_spacing);
-                        let settings_x = min_x - (base_btn_radius * 2.0 + btn_spacing) - 16.;
-                        let commands_x = settings_x - (base_btn_radius * 2.0 + btn_spacing);
-                        painter.vline((min_x+settings_x)*0.5,center_y-9.0..=center_y+9.,egui::Stroke::new(1.,text_color.gamma_multiply(0.14)));
+                        let divider_x = min_x - (base_btn_radius + btn_spacing * 0.5 + 4.);
+                        let tools_right = divider_x - 8.;
+                        let name = painter.layout_no_wrap(
+                            "Comet".to_owned(),
+                            egui::FontId::proportional(dynamic_title_font_size),
+                            text_color,
+                        );
+                        let name_width = name.size().x + 24.;
+                        let show_name = tools_right - text_start_x >= TITLE_COMPACT_WIDTH + name_width;
+                        if show_name {
+                            controls::paint_centered_text(
+                                painter,
+                                egui::pos2(text_start_x, center_y),
+                                egui::Align::Min,
+                                name,
+                                text_color,
+                            );
+                        }
+                        let tools = egui::Rect::from_min_max(
+                            egui::pos2(text_start_x + if show_name { name_width } else { 0. }, title_bar_rect.top()),
+                            egui::pos2(tools_right, title_bar_rect.bottom()),
+                        );
+                        is_hovering_buttons |= self.terminal.show_tools(
+                            ui, theme, tools, ui_alpha_factor, &self.event_tx, &mut self.settings_open,
+                        );
+                        painter.vline(divider_x, center_y-9.0..=center_y+9.,egui::Stroke::new(1.,text_color.gamma_multiply(0.14)));
                         let buttons = [
-                            (commands_x, theme.btn_set_bg, theme.btn_set_icon, WindowButton::Commands),
-                            (
-                                settings_x,
-                                theme.btn_set_bg,
-                                theme.btn_set_icon,
-                                WindowButton::Settings,
-                            ),
                             (
                                 min_x,
                                 theme.btn_min_bg,
@@ -683,18 +656,9 @@ impl eframe::App for MyApp {
                         let hit_size = (base_btn_radius * 2.0 + btn_spacing - 2.0).min(30.0);
                         for (btn_x, bg_col, icon_col, btn_type) in buttons.iter() {
                             let btn_center = egui::pos2(*btn_x, center_y);
-                            let is_app_button =
-                                matches!(btn_type, WindowButton::Settings | WindowButton::Commands);
-                            let btn_rect = if is_app_button {
-                                egui::Rect::from_center_size(btn_center, egui::Vec2::splat(hit_size))
-                            } else {
-                                caption_button_rect(btn_center, hit_size, painter.pixels_per_point())
-                            };
+                            let btn_rect = caption_button_rect(btn_center, hit_size, painter.pixels_per_point());
                             let btn_center = btn_rect.center();
                             let label = match btn_type {
-                                WindowButton::Commands if self.terminal.commands_open() => "收起常用命令",
-                                WindowButton::Commands => "展开常用命令",
-                                WindowButton::Settings => "设置",
                                 WindowButton::Close => "关闭",
                                 WindowButton::Minimize => "最小化",
                                 WindowButton::Maximize if is_maximized => "还原",
@@ -718,46 +682,15 @@ impl eframe::App for MyApp {
                                 base_btn_radius * (1.0 + BTN_HOVER_SCALE * hover_scale);
 
                             let focus_radius = theme.control_radius(btn_rect.size());
-                            let commands_visible = self.terminal.commands_open();
-                            let icon = if *btn_type == WindowButton::Commands && commands_visible {
-                                Icon::PanelClose
-                            } else {
-                                btn_type.icon(is_maximized)
-                            };
-                            if is_app_button {
-                                let active = if *btn_type == WindowButton::Settings {
-                                    self.settings_open
-                                } else {
-                                    commands_visible
-                                };
-                                let highlight = if active || response.has_focus() {
-                                    1.0
-                                } else {
-                                    hover_scale
-                                };
-                                if highlight > 0.0 {
-                                    painter.rect_filled(
-                                        btn_rect,
-                                        focus_radius,
-                                        fade_color(theme.widget_bg_color).gamma_multiply(highlight),
-                                    );
-                                }
-                                let color = if active || is_truly_hovered || response.has_focus() {
-                                    fade_color(theme.logo_color)
-                                } else {
-                                    text_color.gamma_multiply(0.76)
-                                };
-                                icon.paint(painter, btn_center, hit_size * 0.60, color);
-                            } else {
-                                painter.circle_filled(btn_center, current_btn_radius, fade_color(*bg_col));
-                                painter.circle_stroke(btn_center,current_btn_radius,egui::Stroke::new(BTN_STROKE_WIDTH,fade_color(egui::Color32::from_black_alpha(BTN_STROKE_ALPHA))));
-                                icon.paint_on_pixel_center(
-                                    painter,
-                                    btn_center,
-                                    current_btn_radius * 1.45,
-                                    fade_color(*icon_col).gamma_multiply(0.78 + 0.22 * hover_scale),
-                                );
-                            }
+                            let icon = btn_type.icon(is_maximized);
+                            painter.circle_filled(btn_center, current_btn_radius, fade_color(*bg_col));
+                            painter.circle_stroke(btn_center,current_btn_radius,egui::Stroke::new(BTN_STROKE_WIDTH,fade_color(egui::Color32::from_black_alpha(BTN_STROKE_ALPHA))));
+                            icon.paint_on_pixel_center(
+                                painter,
+                                btn_center,
+                                current_btn_radius * 1.45,
+                                fade_color(*icon_col).gamma_multiply(0.78 + 0.22 * hover_scale),
+                            );
                             if response.has_focus() {
                                 painter.rect_stroke(
                                     btn_rect,
@@ -783,12 +716,6 @@ impl eframe::App for MyApp {
                                             currently_maximized = is_maximized,
                                         );
                                         ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
-                                    }
-                                    WindowButton::Settings => {
-                                        self.settings_open = !self.settings_open;
-                                    }
-                                    WindowButton::Commands => {
-                                        self.terminal.toggle_commands(&self.event_tx);
                                     }
                                 }
                             }
@@ -1039,6 +966,7 @@ impl eframe::App for MyApp {
                         actual_corner_radius_u8,
                         fade_color(egui::Color32::from_rgba_unmultiplied(24, 33, 51, 68)),
                     );
+                    self.settings.set_window(frame);
                     if self.settings.show(ctx, &self.state, &self.event_tx) {
                         self.settings_open = false;
                         ctx.request_repaint();
@@ -1117,7 +1045,7 @@ impl eframe::App for MyApp {
                                         };
 
                                         let base_color = if toast.is_error {
-                                            egui::Color32::from_rgb(255, 100, 100)
+                                            theme.btn_close_bg
                                         } else {
                                             theme.text_color
                                         };
@@ -1145,8 +1073,7 @@ impl eframe::App for MyApp {
                                             );
                                             ui.label(
                                                 egui::RichText::new(&toast.text)
-                                                    .color(color)
-                                                    .size(theme.body_font_size as f32 + 2.0),
+                                                    .color(color),
                                             );
                                         });
                                     }

@@ -18,17 +18,18 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 mod serial;
+mod sidebar;
+mod timer;
+use sidebar::Tool;
+pub use sidebar::TITLE_COMPACT_WIDTH;
+use timer::TimerPanel;
 
-use serial::{
-    BackgroundCommand, BackgroundEvent, EventReceiver, PortSettings, SerialWorker, TimedProgress,
-    TimedSend,
-};
+use serial::{BackgroundCommand, BackgroundEvent, EventReceiver, PortSettings, SerialWorker};
 
 const COMMON_BAUD_RATES: [&str; 13] = [
     "1200", "2400", "4800", "9600", "19200", "38400", "57600", "115200", "230400", "460800",
     "921600", "1000000", "2000000",
 ];
-const MIN_TIMED_INTERVAL_MS: u32 = 1;
 
 fn send_text_bounds(frame: egui::Rect, radius: u8, line_height: f32) -> egui::Rect {
     // 紧凑时先让出一行文字和光标的高度，再保留上下留白。
@@ -61,22 +62,6 @@ struct SendDraft {
     text: String,
     format: DisplayMode,
     revision: u64,
-}
-
-struct TimedSendControls {
-    interval_ms: u32,
-    count: u32,
-    active: Option<Arc<TimedProgress>>,
-}
-
-impl Default for TimedSendControls {
-    fn default() -> Self {
-        Self {
-            interval_ms: 1000,
-            count: 10,
-            active: None,
-        }
-    }
 }
 
 pub struct Terminal {
@@ -114,9 +99,10 @@ pub struct Terminal {
     draft_revision: u64,
     pending_draft: Option<SendDraft>,
     recoverable_drafts: VecDeque<SendDraft>,
-    timed_send: TimedSendControls,
+    timer: TimerPanel,
     paused: bool,
     commands: CommandPanel,
+    sidebar: Option<Tool>,
 
     connection: ConnectionState,
     capture_preferences: CapturePreferences,
@@ -161,9 +147,10 @@ impl Default for Terminal {
             draft_revision: 0,
             pending_draft: None,
             recoverable_drafts: VecDeque::new(),
-            timed_send: TimedSendControls::default(),
+            timer: TimerPanel::default(),
             paused: false,
             commands: CommandPanel::default(),
+            sidebar: None,
 
             connection: ConnectionState::Closed,
             capture_preferences: CapturePreferences::default(),
@@ -298,13 +285,13 @@ impl Terminal {
                     }
                 }
                 BackgroundEvent::EditorDrained => self.pending_draft = None,
-                BackgroundEvent::TimedFinished { sent, stopped } => {
-                    self.timed_send.active = None;
-                    let outcome = if stopped { "已停止" } else { "已完成" };
-                    let _ = app_tx.try_send(AppEvent::ToastRequest {
-                        text: format!("定时发送{outcome}，共发送 {sent} 次"),
-                        is_error: false,
-                    });
+                BackgroundEvent::TimedFinished {
+                    id,
+                    run,
+                    sent,
+                    stopped,
+                } => {
+                    self.timer.finish(id, &run, sent, stopped);
                 }
                 BackgroundEvent::Closed(error) => self.finish_connection(app_tx, error),
             }
@@ -321,7 +308,7 @@ impl Terminal {
             self.rx_dirty = true;
         }
         self.connection = ConnectionState::Closed;
-        self.timed_send.active = None;
+        self.timer.disconnect();
         if let Some(draft) = self.pending_draft.take() {
             if self.tx_text.is_empty() && self.draft_revision == draft.revision {
                 self.tx_text = draft.text;
@@ -384,34 +371,6 @@ impl Terminal {
             }
         };
         self.queue_command(BackgroundCommand::Send { bytes, editor }, app_tx)
-    }
-
-    fn start_timed_send(&mut self, app_tx: &Sender<AppEvent>) -> bool {
-        if !self.is_open() || self.timed_send.active.is_some() {
-            return false;
-        }
-        let bytes = match Self::decode_payload(&self.tx_text, self.tx_display_mode, self.add_crlf) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                Self::error(app_tx, error);
-                return false;
-            }
-        };
-        let interval = Duration::from_millis(u64::from(
-            self.timed_send.interval_ms.max(MIN_TIMED_INTERVAL_MS),
-        ));
-        let progress = Arc::new(TimedProgress::default());
-        let command = BackgroundCommand::StartTimed(TimedSend::new(
-            bytes,
-            interval,
-            self.timed_send.count,
-            Arc::clone(&progress),
-        ));
-        if self.queue_command(command, app_tx) {
-            self.timed_send.active = Some(progress);
-            return true;
-        }
-        false
     }
 
     fn queue_command(&self, command: BackgroundCommand, app_tx: &Sender<AppEvent>) -> bool {
@@ -501,20 +460,12 @@ impl Terminal {
         serial::wait_for_workers(&mut self.workers);
     }
 
-    pub fn commands_open(&self) -> bool {
-        self.commands.open
-    }
-
-    pub fn toggle_commands(&mut self, tx: &Sender<AppEvent>) {
-        self.commands.toggle(tx);
-    }
-
     fn config(&mut self, ui: &mut egui::Ui, t: &ThemeConfig, tx: &Sender<AppEvent>) {
         use serialport::{DataBits::*, Parity, StopBits};
         let muted = controls::muted(t);
-        let font = egui::TextStyle::Body.resolve(ui.style());
+        let font = controls::body_font(t);
         let label = |ui: &mut egui::Ui, text: &str| {
-            ui.label(egui::RichText::new(text).font(font.clone()).color(muted));
+            ui.label(controls::field_label(t, text));
         };
         let width = ui.available_width();
         let label_width = ui
@@ -527,13 +478,7 @@ impl Terminal {
         let label_column = label_width + ui.spacing().item_spacing.x;
         let small = width < label_column + 103.;
         let edit_w = if small { width } else { width - label_column };
-        let baud_margin = egui::Margin::symmetric(8, 6);
-        let row_height = (ui.text_style_height(&egui::TextStyle::Body)
-            + ui.spacing().extra_text_line_spacing
-            + baud_margin.sum().y)
-            .ceil()
-            .max(30.);
-        ui.spacing_mut().interact_size.y = row_height;
+        let row_height = controls::field_height(ui, t);
         ui.spacing_mut().item_spacing.y = if ui.available_height() < 480. {
             6.
         } else {
@@ -575,6 +520,7 @@ impl Terminal {
                         egui::ComboBox::from_id_salt(stringify!($field))
                             .icon(controls::chevron)
                             .width(edit_w)
+                            .truncate()
                             .selected_text(selected)
                             .show_ui(ui, |ui| {
                                 for (k, v) in options {
@@ -584,40 +530,58 @@ impl Terminal {
                     });
                 }};
             }
-            row(ui, "串口", &mut |ui| {
-                ui.horizontal(|ui| {
-                    let port = if self.selected_port.is_empty() {
-                        "无设备"
-                    } else {
-                        self.selected_port.as_str()
-                    };
-                    egui::ComboBox::from_id_salt("port")
-                        .icon(controls::chevron)
-                        .width((edit_w - 35.).max(52.))
-                        .selected_text(port)
-                        .show_ui(ui, |ui| {
-                            if self.available_ports.is_empty() {
-                                ui.label("未检测到串口");
-                            }
-                            for port in &self.available_ports {
-                                ui.selectable_value(&mut self.selected_port, port.clone(), port);
-                            }
-                        });
-                    if controls::tool(ui, t, Icon::Refresh, "刷新串口", None).clicked() {
-                        match self.refresh_ports() {
-                            Ok(()) => {
-                                let _ = tx.try_send(AppEvent::ToastRequest {
-                                    text: format!("检测到 {} 个串口", self.available_ports.len()),
-                                    is_error: false,
-                                });
-                            }
-                            Err(error) => Self::error(tx, &format!("无法刷新串口（{error}）")),
+            let port_menu = |ui: &mut egui::Ui, terminal: &mut Self, width: f32| {
+                let port = if terminal.selected_port.is_empty() {
+                    "无设备"
+                } else {
+                    terminal.selected_port.as_str()
+                };
+                egui::ComboBox::from_id_salt("port")
+                    .icon(controls::chevron)
+                    .width(width)
+                    .truncate()
+                    .selected_text(port)
+                    .show_ui(ui, |ui| {
+                        if terminal.available_ports.is_empty() {
+                            ui.label("未检测到串口");
                         }
+                        for port in &terminal.available_ports {
+                            ui.selectable_value(&mut terminal.selected_port, port.clone(), port);
+                        }
+                    });
+            };
+            let refresh = |ui: &mut egui::Ui, terminal: &mut Self| {
+                if controls::tool(ui, t, Icon::Refresh, "刷新串口", None).clicked() {
+                    match terminal.refresh_ports() {
+                        Ok(()) => {
+                            let _ = tx.try_send(AppEvent::ToastRequest {
+                                text: format!("检测到 {} 个串口", terminal.available_ports.len()),
+                                is_error: false,
+                            });
+                        }
+                        Err(error) => Self::error(tx, &format!("无法刷新串口（{error}）")),
                     }
+                }
+            };
+            let refresh_space = controls::TOOL_SIZE + ui.spacing().item_spacing.x;
+            if small && edit_w < controls::COMPACT_SELECT_WIDTH + refresh_space {
+                ui.horizontal(|ui| {
+                    label(ui, "串口");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        refresh(ui, self);
+                    });
                 });
-            });
+                port_menu(ui, self, edit_w);
+            } else {
+                row(ui, "串口", &mut |ui| {
+                    ui.horizontal(|ui| {
+                        port_menu(ui, self, edit_w - refresh_space);
+                        refresh(ui, self);
+                    });
+                });
+            }
             row(ui, "波特率", &mut |ui| {
-                self.baud_rate(ui, t, font.clone(), edit_w, baud_margin);
+                self.baud_rate(ui, t, edit_w, row_height);
             });
             select!(
                 "数据位",
@@ -651,7 +615,6 @@ impl Terminal {
         };
         let connect = egui::Button::new(
             egui::RichText::new(btn)
-                .size(15.)
                 .color(egui::Color32::WHITE)
                 .strong(),
         )
@@ -674,18 +637,18 @@ impl Terminal {
         ui.add_space(6.);
         ui.separator();
         ui.add_space(3.);
-        ui.spacing_mut().interact_size.y = 24.;
+        ui.spacing_mut().interact_size.y = controls::SWITCH_ROW_HEIGHT;
         ui.spacing_mut().item_spacing.y = 7.;
         ui.horizontal(|ui| controls::heading(ui, t, Icon::Down, "接收设置"));
-        if controls::switch(ui, t, "显示时间戳", &mut self.show_timestamp).changed() {
+        if controls::switch(ui, t, width, "显示时间戳", &mut self.show_timestamp).changed() {
             self.rx_dirty = true;
         }
-        if controls::switch(ui, t, "自动滚动", &mut self.is_auto_scroll).changed() {
+        if controls::switch(ui, t, width, "自动滚动", &mut self.is_auto_scroll).changed() {
             self.rx_follow_pending = self.is_auto_scroll;
         }
         ui.separator();
         ui.horizontal(|ui| controls::heading(ui, t, Icon::Up, "发送设置"));
-        controls::switch(ui, t, "追加 CRLF", &mut self.add_crlf);
+        controls::switch(ui, t, width, "追加 CRLF", &mut self.add_crlf);
         ui.separator();
         ui.horizontal(|ui| controls::heading(ui, t, Icon::Chart, "传输统计"));
         for (kind, color, key, bytes) in [
@@ -708,20 +671,16 @@ impl Terminal {
         }
     }
 
-    fn baud_rate(
-        &mut self,
-        ui: &mut egui::Ui,
-        t: &ThemeConfig,
-        font: egui::FontId,
-        width: f32,
-        margin: egui::Margin,
-    ) {
+    fn baud_rate(&mut self, ui: &mut egui::Ui, t: &ThemeConfig, width: f32, height: f32) {
         let arrow = egui::IdSalt::new("baud-rate-arrow");
-        let field = controls::singleline(&mut self.baud_rate_str, font, None)
+        let field = controls::singleline(&mut self.baud_rate_str, t, None)
             .id_salt("baud-rate")
             .desired_width(width)
-            .margin(margin)
-            .suffix(egui::Atom::custom(arrow, egui::vec2(22., 20.)))
+            .min_size(egui::vec2(0., height))
+            .suffix(egui::Atom::custom(
+                arrow,
+                egui::vec2(ui.spacing().icon_width, 20.),
+            ))
             .show(ui)
             .response;
         if let Some(rect) = field.rect(arrow) {
@@ -738,11 +697,9 @@ impl Terminal {
             controls::chevron(ui, rect, ui.style().interact(&button), open);
             popup.show(|ui| {
                 ui.set_min_width(menu_width);
-                ui.spacing_mut().interact_size.y = 25.;
                 ui.visuals_mut().selection.bg_fill = t.logo_color.gamma_multiply(0.14);
-                egui::ScrollArea::vertical()
+                controls::scroll_area(egui::ScrollArea::vertical())
                     .max_height(260.)
-                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         for rate in COMMON_BAUD_RATES {
@@ -772,11 +729,7 @@ impl Terminal {
             } else {
                 "UTF-8"
             };
-            if ui
-                .small_button(label)
-                .on_hover_text("切换 UTF-8 / HEX")
-                .clicked()
-            {
+            if ui.button(label).on_hover_text("切换 UTF-8 / HEX").clicked() {
                 *mode = if old == DisplayMode::Hex {
                     DisplayMode::Ascii
                 } else {
@@ -827,12 +780,37 @@ impl Terminal {
         self.refresh_rx_display();
     }
 
+    fn filter_summary(&mut self, ui: &mut egui::Ui, t: &ThemeConfig) {
+        if !self.filters.active() {
+            return;
+        }
+        let rules = self.filters.active_rule_count();
+        let summary = match (self.filters.has_search(), rules) {
+            (true, 0) => "搜索中".to_owned(),
+            (true, _) => format!("搜索中 · {rules} 条规则"),
+            (false, _) => format!("{rules} 条筛选规则"),
+        };
+        if ui
+            .link(controls::secondary(t, summary).color(t.logo_color))
+            .on_hover_text("查看搜索与筛选")
+            .clicked()
+        {
+            self.sidebar = Some(Tool::Filter);
+            self.filters.focus_search();
+        }
+    }
+
     fn receive(&mut self, ui: &mut egui::Ui, t: &ThemeConfig, tx: &Sender<AppEvent>) {
         let w = ui.available_width();
         self.filters.refresh(&self.cached_rx_lines);
+        let filtering = self.sidebar == Some(Tool::Filter);
+        let inline_summary = w >= 480.;
         ui.horizontal(|ui| {
             if w >= 290. {
                 controls::heading(ui, t, Icon::Wave, "收发记录");
+                if inline_summary {
+                    self.filter_summary(ui, t);
+                }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if w < 210. {
@@ -892,22 +870,6 @@ impl Terminal {
                         is_error: false,
                     });
                 }
-                let filter_hint = if self.filters.open {
-                    "收起筛选"
-                } else {
-                    "搜索与筛选记录"
-                };
-                if controls::tool(
-                    ui,
-                    t,
-                    Icon::Filter,
-                    filter_hint,
-                    Some(self.filters.open || self.filters.active()),
-                )
-                .clicked()
-                {
-                    self.filters.open = !self.filters.open;
-                }
                 if w >= 290. {
                     ui.separator();
                 }
@@ -921,30 +883,24 @@ impl Terminal {
             self.rx_dirty = true;
             self.refresh_rx_display();
         }
-        if self.filters.open {
-            self.filters.show(ui, t);
-        } else if self.filters.active() {
-            let rules = self.filters.active_rule_count();
-            let summary = match (self.filters.has_search(), rules) {
-                (true, 0) => "搜索已启用".to_owned(),
-                (true, _) => format!("搜索已启用 · {rules} 条筛选规则生效"),
-                (false, _) => format!("{rules} 条筛选规则生效"),
-            };
-            ui.label(egui::RichText::new(summary).size(12.).color(t.logo_color));
+        if !inline_summary && !filtering {
+            self.filter_summary(ui, t);
         }
         if self.omitted_rx_bytes != 0 || self.omitted_tx_bytes != 0 {
             ui.label(
-                egui::RichText::new(format!(
-                    "界面繁忙时已省略收发记录 · 接收 {} B · 发送 {} B",
-                    self.omitted_rx_bytes, self.omitted_tx_bytes
-                ))
-                .size(12.)
+                controls::secondary(
+                    t,
+                    format!(
+                        "界面繁忙时已省略收发记录 · 接收 {} B · 发送 {} B",
+                        self.omitted_rx_bytes, self.omitted_tx_bytes
+                    ),
+                )
                 .color(t.logo_color),
             );
         }
         self.filters.refresh(&self.cached_rx_lines);
         self.rx_follow_pending |=
-            self.rx_search_position && (!self.filters.open || !self.filters.has_search_hits());
+            self.rx_search_position && (!filtering || !self.filters.has_search_hits());
         ui.add_space(3.);
         ui.separator();
         ui.add_space(3.);
@@ -974,19 +930,31 @@ impl Terminal {
             } else {
                 ("等待连接", "选择串口并打开连接，即可接收数据")
             };
-            p.text(
+            let title = egui::WidgetText::from(controls::title(t, title)).into_galley(
+                ui,
+                Some(egui::TextWrapMode::Truncate),
+                w,
+                egui::TextStyle::Heading,
+            );
+            controls::paint_centered_text(
+                p,
                 c + egui::vec2(0., if large { 24. } else { 0. }),
-                egui::Align2::CENTER_CENTER,
+                egui::Align::Center,
                 title,
-                egui::FontId::proportional(17.),
                 t.text_color,
             );
             if large {
-                p.text(
+                let subtitle = egui::WidgetText::from(controls::secondary(t, sub)).into_galley(
+                    ui,
+                    Some(egui::TextWrapMode::Truncate),
+                    w,
+                    egui::TextStyle::Small,
+                );
+                controls::paint_centered_text(
+                    p,
                     c + egui::vec2(0., 51.),
-                    egui::Align2::CENTER_CENTER,
-                    sub,
-                    egui::FontId::proportional(14.),
+                    egui::Align::Center,
+                    subtitle,
                     controls::muted(t),
                 );
             }
@@ -994,10 +962,11 @@ impl Terminal {
             let row_h = ui.text_style_height(&egui::TextStyle::Monospace);
             let row_step = row_h + ui.spacing().item_spacing.y;
             let row_count = self.filters.visible.len();
-            let jump = self.filters.take_jump();
+            let jump = self.filters.take_jump(filtering);
             let follow = std::mem::take(&mut self.rx_follow_pending) && self.is_auto_scroll;
-            let mut scroll = egui::ScrollArea::both()
+            let mut scroll = controls::scroll_area(egui::ScrollArea::both())
                 .id_salt("rx")
+                .content_margin(egui::Margin::same(controls::SCROLL_INSET))
                 .auto_shrink([false, false])
                 .min_scrolled_height(0.)
                 .stick_to_bottom(self.is_auto_scroll && jump.is_none());
@@ -1022,6 +991,11 @@ impl Terminal {
                 ui.ctx().request_repaint();
             }
             scroll.show_rows(ui, row_h, row_count, |ui, rows| {
+                // The two-axis viewport can pan past the leading content margins.
+                // Keep the native overlay bars outside the painted data at every offset.
+                let mut clip = ui.clip_rect();
+                clip.max -= egui::Vec2::splat(f32::from(controls::SCROLL_INSET));
+                ui.shrink_clip_rect(clip);
                 for i in rows {
                     let line = &self.cached_rx_lines[self.filters.visible[i]];
                     ui.add(self.filters.label(i, line, t));
@@ -1034,7 +1008,14 @@ impl Terminal {
         let w = ui.available_width();
         if ui.available_height() > 72. {
             ui.horizontal(|ui| {
-                controls::heading(ui, t, Icon::Send, "数据发送");
+                // 保留图标、间距和格式切换按钮的宽度，窄窗只缩短标题文字。
+                let title =
+                    if w < 4. * t.heading_font_size as f32 + controls::body_font(t).size * 6. {
+                        "发送"
+                    } else {
+                        "数据发送"
+                    };
+                controls::heading(ui, t, Icon::Send, title);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if Self::mode(ui, t, &mut self.tx_display_mode) {
                         self.note_draft_edit();
@@ -1057,12 +1038,13 @@ impl Terminal {
         };
         let gap = (w * 0.025).clamp(4., 8.);
         let bottom = area.bottom() - footer_height;
-        let timed_rect = egui::Rect::from_min_max(
-            egui::pos2(area.right() - (w * 0.1).clamp(46., 58.), area.top()),
-            egui::pos2(area.right(), bottom),
-        );
-        let mut send_rect = timed_rect;
-        send_rect.set_right(timed_rect.left() - gap);
+        let mut send_rect = egui::Rect::from_min_max(area.min, egui::pos2(area.right(), bottom));
+        let stop_rect = (self.timer.active_count() != 0).then(|| {
+            let mut rect = send_rect;
+            rect.set_left(area.right() - (w * 0.12).clamp(61., 74.));
+            send_rect.set_right(rect.left() - gap);
+            rect
+        });
         send_rect.set_left(send_rect.right() - (w * 0.16).clamp(50., 96.));
         let input = egui::Rect::from_min_max(area.min, egui::pos2(send_rect.left() - gap, bottom));
         let input_radius = t.control_radius(input.size());
@@ -1099,8 +1081,9 @@ impl Terminal {
             if inner.is_positive() {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
                     ui.shrink_clip_rect(inner);
-                    egui::ScrollArea::vertical()
+                    controls::scroll_area(egui::ScrollArea::vertical())
                         .id_salt("tx")
+                        .content_margin(egui::Margin::symmetric(controls::SCROLL_INSET, 0))
                         .max_height(inner.height())
                         .min_scrolled_height(0.0)
                         .auto_shrink([false, false])
@@ -1113,10 +1096,9 @@ impl Terminal {
                             }
                             let response = ui
                                 .add(
-                                    egui::TextEdit::multiline(&mut self.tx_text)
+                                    controls::multiline(&mut self.tx_text, t, hint)
                                         .id(id)
-                                        .hint_text(hint)
-                                        .min_size(inner.size())
+                                        .min_size(egui::vec2(ui.available_width(), inner.height()))
                                         .desired_width(f32::INFINITY)
                                         .desired_rows(1)
                                         .frame(egui::Frame::NONE),
@@ -1171,15 +1153,10 @@ impl Terminal {
         } else {
             (controls::muted(t), t.widget_bg_color)
         };
-        let button = egui::Button::new(
-            egui::RichText::new(button_text)
-                .size(15.)
-                .strong()
-                .color(foreground),
-        )
-        .fill(background)
-        .wrap_mode(egui::TextWrapMode::Extend)
-        .corner_radius(t.control_radius(send_rect.size()));
+        let button = egui::Button::new(egui::RichText::new(button_text).strong().color(foreground))
+            .fill(background)
+            .wrap_mode(egui::TextWrapMode::Extend)
+            .corner_radius(t.control_radius(send_rect.size()));
         let response = ui
             .scope_builder(egui::UiBuilder::new().max_rect(send_rect), |ui| {
                 if !can_send {
@@ -1195,7 +1172,9 @@ impl Terminal {
         } else if response.on_hover_text("Ctrl + Enter").clicked() || enter {
             self.send_data(tx);
         }
-        self.timed_send_button(ui, t, timed_rect, tx);
+        if let Some(rect) = stop_rect {
+            self.quick_stop_timers(ui, t, rect);
+        }
 
         if footer_height > 0. {
             let footer = egui::Rect::from_min_max(
@@ -1221,10 +1200,8 @@ impl Terminal {
                             ui.allocate_exact_size(egui::Vec2::splat(13.), egui::Sense::hover());
                         Icon::Warning.paint(ui.painter(), icon.center(), 13., t.btn_close_bg);
                         ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(error).size(12.).color(t.text_color),
-                            )
-                            .truncate(),
+                            egui::Label::new(controls::secondary(t, error).color(t.btn_close_bg))
+                                .truncate(),
                         )
                         .on_hover_text(error);
                     }
@@ -1233,119 +1210,8 @@ impl Terminal {
         }
     }
 
-    fn timed_send_button(
-        &mut self,
-        ui: &mut egui::Ui,
-        t: &ThemeConfig,
-        rect: egui::Rect,
-        tx: &Sender<AppEvent>,
-    ) {
-        let radius = t.control_radius(rect.size());
-        if let Some(progress) = &self.timed_send.active {
-            let sent = progress.sent.load(Ordering::Relaxed);
-            let stopped = progress.stop_requested.load(Ordering::Relaxed);
-            let status = if self.timed_send.count == 0 {
-                format!("已发送 {sent} 次")
-            } else {
-                format!("已发送 {sent}/{} 次", self.timed_send.count)
-            };
-            let button = egui::Button::new(egui::RichText::new("停止").color(t.text_color))
-                .fill(t.btn_close_bg.gamma_multiply(0.18))
-                .wrap_mode(egui::TextWrapMode::Extend)
-                .corner_radius(radius);
-            let response = ui
-                .add_enabled_ui(!stopped && self.is_open(), |ui| ui.put(rect, button))
-                .inner;
-            if response
-                .on_hover_text(format!("{status}。停止后，已开始的这一条会继续发完。"))
-                .on_disabled_hover_text(format!("{status}。正在停止定时发送。"))
-                .clicked()
-            {
-                progress.stop_requested.store(true, Ordering::Relaxed);
-            }
-            return;
-        }
-
-        let button = ui.put(
-            rect,
-            egui::Button::new("定时")
-                .wrap_mode(egui::TextWrapMode::Extend)
-                .corner_radius(radius),
-        );
-        let popup = egui::Popup::from_toggle_button_response(&button)
-            .align(egui::RectAlign::TOP_END)
-            .gap(6.)
-            .width(226.)
-            .frame(
-                egui::Frame::popup(ui.style())
-                    .inner_margin(12)
-                    .corner_radius(t.panel_radius().min(12)),
-            )
-            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
-        popup.show(|ui| {
-            ui.set_width(226.);
-            ui.label(
-                egui::RichText::new("定时发送")
-                    .strong()
-                    .size(t.heading_font_size as f32),
-            );
-            ui.label(egui::RichText::new("使用当前发送框的内容和格式。").color(controls::muted(t)));
-            ui.add_space(4.);
-            egui::Grid::new("timed-send-options")
-                .num_columns(2)
-                .spacing([14., 6.])
-                .show(ui, |ui| {
-                    let label = ui.label("发送间隔");
-                    ui.add_sized(
-                        [108., 28.],
-                        egui::DragValue::new(&mut self.timed_send.interval_ms)
-                            .range(MIN_TIMED_INTERVAL_MS..=u32::MAX)
-                            .speed(10.)
-                            .suffix(" ms"),
-                    )
-                    .labelled_by(label.id);
-                    ui.end_row();
-                    let label = ui.label("发送次数");
-                    ui.add_sized(
-                        [108., 28.],
-                        egui::DragValue::new(&mut self.timed_send.count).range(0..=u32::MAX),
-                    )
-                    .labelled_by(label.id);
-                    ui.end_row();
-                });
-            ui.label(
-                egui::RichText::new("先等待一个间隔再发送。次数为 0 时持续发送。")
-                    .color(controls::muted(t)),
-            );
-            ui.add_space(4.);
-            let disabled_reason = if self.is_open() {
-                Self::validate_payload(&self.tx_text, self.tx_display_mode).err()
-            } else {
-                Some("请先打开串口")
-            };
-            let enabled = disabled_reason.is_none();
-            let start_label = egui::RichText::new("开始定时发送").color(if enabled {
-                egui::Color32::WHITE
-            } else {
-                controls::muted(t)
-            });
-            let start_button = egui::Button::new(start_label).fill(if enabled {
-                t.logo_color
-            } else {
-                t.widget_bg_color
-            });
-            let start = ui
-                .add_enabled_ui(enabled, |ui| {
-                    ui.add_sized([ui.available_width(), 30.], start_button)
-                })
-                .inner;
-            if let Some(reason) = disabled_reason {
-                ui.label(egui::RichText::new(reason).color(controls::muted(t)));
-            } else if start.clicked() && self.start_timed_send(tx) {
-                ui.close();
-            }
-        });
-        button.on_hover_text("定时发送");
+    fn dialog_open(&self) -> bool {
+        self.commands.dialog_open() || self.timer.dialog_open()
     }
 
     pub fn show_content(
@@ -1358,26 +1224,54 @@ impl Terminal {
         self.refresh_rx_frame(ui.ctx());
         let t = &state.theme;
         let available = ui.available_rect_before_wrap();
-        let panel = self.commands.rect(available, t.ui_spacing);
-        let compact = panel.is_some_and(|(_, compact)| compact);
+        let dialog_open = self.dialog_open();
+        if ui.is_enabled() && !dialog_open && !egui::Popup::is_any_open(ui.ctx()) {
+            if ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::F)) {
+                self.sidebar = Some(Tool::Filter);
+                self.filters.focus_search();
+            }
+            if self.sidebar.is_some()
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                self.sidebar = None;
+            }
+        }
+        let panel = self
+            .sidebar
+            .map(|tool| (tool, sidebar::panel_rect(available, t.ui_spacing)));
+        let compact = panel.is_some_and(|(_, (_, compact))| compact);
         let mut workbench = available;
         let mut action = None;
-        if let Some((rect, false)) = panel {
+        if let Some((tool, (rect, false))) = panel {
             workbench.max.x = rect.left() - t.ui_spacing;
-            let is_open = self.is_open();
-            action = self.commands.show_panel(ui, t, rect, is_open);
+            action = self.show_sidebar(ui, t, tx, tool, rect, false);
         }
-        let dialog_open = self.commands.dialog_open();
         ui.scope_builder(egui::UiBuilder::new().max_rect(workbench), |ui| {
             ui.shrink_clip_rect(workbench);
-            if compact || dialog_open {
+            if compact || self.dialog_open() {
                 ui.disable();
             }
             self.show_workbench(ui, t, tx, layout);
         });
-        if let Some((rect, true)) = panel {
-            let is_open = self.is_open();
-            action = self.commands.show_panel(ui, t, rect, is_open);
+        if let Some((tool, (rect, true))) = panel {
+            ui.painter().rect_filled(
+                available,
+                t.panel_radius(),
+                egui::Color32::from_black_alpha(40),
+            );
+            let outside = egui::Rect::from_min_max(available.min, rect.left_bottom());
+            if !dialog_open
+                && ui
+                    .interact(
+                        outside,
+                        ui.scope_id().with("dismiss-sidebar"),
+                        egui::Sense::click(),
+                    )
+                    .clicked()
+            {
+                self.sidebar = None;
+            }
+            action = self.show_sidebar(ui, t, tx, tool, rect, true);
         }
         match action {
             Some(CommandAction::Fill(command)) => {
@@ -1385,7 +1279,7 @@ impl Terminal {
                 self.tx_display_mode = command.format;
                 self.note_draft_edit();
                 if compact {
-                    self.commands.open = false;
+                    self.sidebar = None;
                 }
                 let _ = tx.try_send(AppEvent::ToastRequest {
                     text: "已填入发送框".to_owned(),
@@ -1395,15 +1289,22 @@ impl Terminal {
             Some(CommandAction::Send(command)) => {
                 self.send_payload(&command.content, command.format, tx);
             }
+            Some(CommandAction::Timer(command)) => {
+                self.timer.from_command(command, self.add_crlf);
+            }
             None => {}
         }
-        if ui.is_enabled() && self.commands.dialog_open() {
+        if ui.is_enabled() && self.dialog_open() {
             ui.painter().rect_filled(
                 available,
                 t.panel_radius(),
                 egui::Color32::from_black_alpha(48),
             );
-            self.commands.show_dialog(ui.ctx(), t, tx);
+            if self.timer.dialog_open() {
+                self.show_timer_dialog(ui.ctx(), t);
+            } else {
+                self.commands.show_dialog(ui.ctx(), t, tx);
+            }
         }
     }
 
@@ -1435,7 +1336,7 @@ impl Terminal {
             ui.add_space(6.);
             ui.separator();
             ui.add_space(6.);
-            egui::ScrollArea::vertical()
+            controls::scroll_area(egui::ScrollArea::vertical())
                 .id_salt("settings")
                 .min_scrolled_height(0.)
                 .auto_shrink([false, false])
@@ -1458,12 +1359,6 @@ mod tests {
         for (size, scale) in [(14, 1.), (20, 1.25)] {
             let ctx = egui::Context::default();
             crate::setup_custom_fonts(&ctx);
-            ctx.global_style_mut(|style| {
-                style.spacing.button_padding = egui::vec2(9., 5.);
-                for kind in [egui::TextStyle::Body, egui::TextStyle::Button] {
-                    style.text_styles.get_mut(&kind).unwrap().size = size as f32;
-                }
-            });
             let theme = ThemeConfig {
                 body_font_size: size,
                 ..Default::default()
@@ -1485,7 +1380,11 @@ mod tests {
                 .get_mut(&egui::ViewportId::ROOT)
                 .unwrap()
                 .native_pixels_per_point = Some(scale);
-            let output = ctx.run_ui(input, |ui| terminal.config(ui, &theme, &tx));
+            let mut output = ctx.run_ui(input, |ui| {
+                controls::apply_theme(ui, &theme);
+                terminal.config(ui, &theme, &tx);
+            });
+            output.textures_delta.clear();
             let bounds = |value: &str| {
                 output
                     .shapes
@@ -1663,6 +1562,7 @@ mod tests {
         };
 
         let initial_tail = offset(&mut term).y;
+        term.sidebar = Some(Tool::Filter);
         term.filters.set_test_search("needle");
         let match_position = offset(&mut term);
         assert!(match_position.x > 300., "{match_position:?}");
@@ -1686,7 +1586,7 @@ mod tests {
 
         term.filters.set_test_search("needle");
         assert!(offset(&mut term).x > 300.);
-        term.filters.open = false;
+        term.sidebar = None;
         let collapsed_position = offset(&mut term);
         assert_eq!(collapsed_position.x, 0.);
         assert!(collapsed_position.y > match_position.y);
