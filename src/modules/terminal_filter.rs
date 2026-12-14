@@ -162,9 +162,12 @@ impl Pattern {
         width: f32,
     ) -> bool {
         let edit = ui.add(
-            egui::TextEdit::singleline(&mut self.value)
-                .desired_width(width)
-                .hint_text(hint),
+            controls::singleline(
+                &mut self.value,
+                egui::TextStyle::Body.resolve(ui.style()),
+                Some(hint),
+            )
+            .desired_width(width),
         );
         let before = self.kind;
         egui::ComboBox::from_id_salt(key)

@@ -446,18 +446,29 @@ impl Terminal {
 
     fn config(&mut self, ui: &mut egui::Ui, t: &ThemeConfig, tx: &Sender<AppEvent>) {
         use serialport::{DataBits::*, Parity, StopBits};
-        let small = ui.available_width() < 164.;
         let muted = controls::muted(t);
+        let font = egui::TextStyle::Body.resolve(ui.style());
         let label = |ui: &mut egui::Ui, text: &str| {
-            ui.label(
-                egui::RichText::new(text)
-                    .size(t.body_font_size as f32)
-                    .color(muted),
-            );
+            ui.label(egui::RichText::new(text).font(font.clone()).color(muted));
         };
         let width = ui.available_width();
-        let edit_w = if small { width } else { width - 61. };
-        ui.spacing_mut().interact_size.y = 30.;
+        let label_width = ui
+            .painter()
+            .layout_no_wrap("波特率".to_owned(), font.clone(), muted)
+            .size()
+            .x
+            .ceil()
+            .max(53.);
+        let label_column = label_width + ui.spacing().item_spacing.x;
+        let small = width < label_column + 103.;
+        let edit_w = if small { width } else { width - label_column };
+        let baud_margin = egui::Margin::symmetric(8, 6);
+        let row_height = (ui.text_style_height(&egui::TextStyle::Body)
+            + ui.spacing().extra_text_line_spacing
+            + baud_margin.sum().y)
+            .ceil()
+            .max(30.);
+        ui.spacing_mut().interact_size.y = row_height;
         ui.spacing_mut().item_spacing.y = if ui.available_height() < 480. {
             6.
         } else {
@@ -473,13 +484,15 @@ impl Terminal {
                     edit(ui);
                 } else {
                     ui.horizontal(|ui| {
-                        let (rect, _) =
-                            ui.allocate_exact_size(egui::vec2(53., 30.), egui::Sense::hover());
+                        let (rect, _) = ui.allocate_exact_size(
+                            egui::vec2(label_width, row_height),
+                            egui::Sense::hover(),
+                        );
                         ui.painter().text(
                             rect.left_center(),
                             egui::Align2::LEFT_CENTER,
                             title,
-                            egui::FontId::proportional(t.body_font_size as f32),
+                            font.clone(),
                             muted,
                         );
                         edit(ui);
@@ -540,9 +553,9 @@ impl Terminal {
             });
             row(ui, "波特率", &mut |ui| {
                 ui.add(
-                    egui::TextEdit::singleline(&mut self.baud_rate_str)
+                    controls::singleline(&mut self.baud_rate_str, font.clone(), None)
                         .desired_width(edit_w)
-                        .margin(egui::Margin::symmetric(8, 6)),
+                        .margin(baud_margin),
                 );
             });
             select!(
@@ -1208,6 +1221,69 @@ impl Terminal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn serial_configuration_centers_labels_next_to_values_at_larger_sizes() {
+        for (size, scale) in [(14, 1.), (20, 1.25)] {
+            let ctx = egui::Context::default();
+            crate::setup_custom_fonts(&ctx);
+            ctx.global_style_mut(|style| {
+                style.spacing.button_padding = egui::vec2(9., 5.);
+                for kind in [egui::TextStyle::Body, egui::TextStyle::Button] {
+                    style.text_styles.get_mut(&kind).unwrap().size = size as f32;
+                }
+            });
+            let theme = ThemeConfig {
+                body_font_size: size,
+                ..Default::default()
+            };
+            let (tx, _rx) = flume::unbounded();
+            let mut terminal = Terminal {
+                selected_port: "COM7".to_owned(),
+                ..Default::default()
+            };
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(240., 450.),
+                )),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(scale);
+            let output = ctx.run_ui(input, |ui| terminal.config(ui, &theme, &tx));
+            let bounds = |value: &str| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.job.text == value => {
+                            Some(text.visual_bounding_rect())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("找不到绘制文本 {value}"))
+            };
+            for (label, value) in [
+                ("串口", "COM7"),
+                ("波特率", "115200"),
+                ("数据位", "8"),
+                ("校验位", "无"),
+                ("停止位", "1"),
+            ] {
+                let label_bounds = bounds(label);
+                let value_bounds = bounds(value);
+                assert!(label_bounds.right() + 8. <= value_bounds.left(), "{label}");
+                assert!(
+                    (label_bounds.center().y - value_bounds.center().y).abs() <= 2.,
+                    "{label}: {label_bounds:?} vs. {value_bounds:?}"
+                );
+            }
+        }
+    }
 
     fn events() -> (serial::EventSender, EventReceiver) {
         serial::event_channel(egui::Context::default())

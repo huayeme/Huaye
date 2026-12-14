@@ -3,7 +3,7 @@ use crate::core::config::{CapturePreferences, DisplayMode};
 use crate::core::events::AppEvent;
 use crate::core::state::GlobalState;
 use crate::core::theme::ThemeConfig;
-use eframe::egui;
+use eframe::egui::{self, AtomExt as _};
 use std::io::Read;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -116,15 +116,24 @@ impl SettingsModule {
         let modal = controls::modal(egui::Id::unique("settings-modal"), theme).show(ctx, |ui| {
             ui.set_width(width);
             ui.spacing_mut().item_spacing = egui::vec2(8., 8.);
-            ui.horizontal(|ui| {
-                controls::heading(ui, theme, Icon::Settings, "设置");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if controls::tool(ui, theme, Icon::Close, "关闭设置", None).clicked() {
-                        ui.close();
-                    }
-                    self.search(ui, theme, (width * 0.43).clamp(104., 202.));
-                });
-            });
+            let font = egui::FontId::proportional(setting_font(theme));
+            let search_height = (ui.fonts_mut(|f| f.row_height(&font)) + 8.).max(34.);
+            let heading_font = egui::FontId::proportional(theme.heading_font_size as f32);
+            let header_height = search_height.max(ui.fonts_mut(|f| f.row_height(&heading_font)));
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, header_height),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    controls::heading(ui, theme, Icon::Settings, "设置");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if controls::tool(ui, theme, Icon::Close, "关闭设置", None).clicked() {
+                            ui.close();
+                        }
+                        let size = egui::vec2((width * 0.43).clamp(104., 202.), search_height);
+                        self.search(ui, theme, size, font);
+                    });
+                },
+            );
             ui.add_space(2.);
 
             let (rect, _) =
@@ -170,39 +179,41 @@ impl SettingsModule {
         modal.should_close()
     }
 
-    fn search(&mut self, ui: &mut egui::Ui, theme: &ThemeConfig, width: f32) {
+    fn search(
+        &mut self,
+        ui: &mut egui::Ui,
+        theme: &ThemeConfig,
+        size: egui::Vec2,
+        font: egui::FontId,
+    ) {
+        let radius = theme.control_radius(size);
         let frame = egui::Frame::new()
             .fill(theme.widget_bg_color)
             .stroke(controls::line(theme))
-            .corner_radius(theme.control_radius(egui::vec2(width, 30.)))
+            .corner_radius(radius)
             .inner_margin(egui::Margin::symmetric(8, 3));
-        ui.allocate_ui_with_layout(
-            egui::vec2(width, 30.),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                let search = frame.show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.x = 5.;
-                    let (icon, _) =
-                        ui.allocate_exact_size(egui::Vec2::splat(15.), egui::Sense::hover());
-                    Icon::Search.paint(ui.painter(), icon.center(), 15., controls::muted(theme));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.query)
-                            .hint_text("搜索设置")
-                            .desired_width(width - 38.)
-                            .font(egui::FontId::proportional(setting_font(theme)))
-                            .frame(egui::Frame::NONE),
-                    )
-                });
-                if search.inner.has_focus() {
-                    ui.painter().rect_stroke(
-                        search.response.rect,
-                        frame.corner_radius,
-                        egui::Stroke::new(1., theme.logo_color),
-                        egui::StrokeKind::Inside,
-                    );
-                }
-            },
+        let icon_color = controls::muted(theme);
+        let prefix = egui::Atom::paint(egui::Vec2::splat(15.), move |ui, args| {
+            Icon::Search.paint(ui.painter(), args.rect.center(), 15., icon_color);
+        })
+        .atom_align(egui::Align2::LEFT_CENTER);
+        ui.spacing_mut().icon_spacing = 5.;
+        let search = ui.add(
+            controls::singleline(&mut self.query, font, Some("搜索设置"))
+                .id_salt("settings-search")
+                .desired_width(size.x)
+                .min_size(size)
+                .prefix(prefix)
+                .frame(frame),
         );
+        if search.has_focus() {
+            ui.painter().rect_stroke(
+                search.rect,
+                radius,
+                egui::Stroke::new(1., theme.logo_color),
+                egui::StrokeKind::Inside,
+            );
+        }
     }
 
     fn body(
@@ -449,11 +460,13 @@ fn capture_settings(ui: &mut egui::Ui, theme: &ThemeConfig, preferences: &mut Ca
     divider(ui, theme);
     let label = ui.label(egui::RichText::new("保存目录").size(setting_font(theme)));
     ui.add(
-        egui::TextEdit::singleline(&mut preferences.directory)
-            .id_salt("capture-directory")
-            .hint_text("程序目录下的 captures")
-            .font(egui::FontId::proportional(setting_font(theme)))
-            .desired_width(f32::INFINITY),
+        controls::singleline(
+            &mut preferences.directory,
+            egui::FontId::proportional(setting_font(theme)),
+            Some("程序目录下的 captures"),
+        )
+        .id_salt("capture-directory")
+        .desired_width(f32::INFINITY),
     )
     .labelled_by(label.id)
     .on_hover_text("可输入或粘贴目录。相对路径从程序目录开始。");
@@ -507,18 +520,23 @@ fn setting_row(
             ui.scope(label_ui);
             action(ui);
         } else {
-            ui.horizontal(|ui| {
-                let label_width = width - control_width - ui.spacing().item_spacing.x;
-                ui.allocate_ui_with_layout(
-                    egui::vec2(label_width, 27.),
-                    egui::Layout::top_down(egui::Align::Min),
-                    |ui| {
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, 28.),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    let label_width = width - control_width - ui.spacing().item_spacing.x;
+                    let label_layout = if detail.is_some() {
+                        egui::Layout::top_down(egui::Align::Min)
+                    } else {
+                        egui::Layout::left_to_right(egui::Align::Center)
+                    };
+                    ui.allocate_ui_with_layout(egui::vec2(label_width, 28.), label_layout, |ui| {
                         ui.set_width(label_width);
                         label_ui(ui);
-                    },
-                );
-                action(ui);
-            });
+                    });
+                    action(ui);
+                },
+            );
         }
     })
     .response
@@ -659,6 +677,198 @@ fn sidebar_item(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_keeps_hint_text_input_and_cursor_on_the_header_centerline() {
+        for (size, font, scale) in [
+            (egui::vec2(1040., 660.), 14, 1.),
+            (egui::vec2(390., 340.), 14, 1.25),
+            (egui::vec2(1040., 660.), 20, 1.5),
+        ] {
+            let ctx = egui::Context::default();
+            crate::setup_custom_fonts(&ctx);
+            ctx.global_style_mut(|style| style.visuals.text_cursor.blink = false);
+            let mut state = GlobalState::default();
+            state.theme.body_font_size = font;
+            let (tx, _rx) = flume::unbounded();
+            let mut settings = SettingsModule::new();
+            let window = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+            let mut frame = |events| {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(window),
+                    events,
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .get_mut(&egui::ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(scale);
+                ctx.run_ui(input, |ui| assert!(!settings.show(ui.ctx(), &state, &tx)))
+            };
+            frame(Vec::new());
+            let empty = frame(Vec::new());
+            let search_box = empty
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(shape) if shape.fill == state.theme.widget_bg_color => {
+                        Some(shape.rect)
+                    }
+                    _ => None,
+                })
+                .expect("settings search frame");
+            let hint = painted_text(&empty, "搜索设置").visual_bounding_rect();
+            let title = painted_text(&empty, "设置").visual_bounding_rect();
+            let center = search_box.center().y;
+            assert!(
+                (hint.center().y - center).abs() <= 1.5,
+                "{hint:?} {search_box:?}"
+            );
+            assert!(
+                (title.center().y - center).abs() <= 1.5,
+                "{title:?} {search_box:?}"
+            );
+            for x in [search_box.left() + 16., search_box.right() + 21.] {
+                let anchor = egui::pos2(x, center);
+                let icon = empty
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Mesh(mesh) if mesh.calc_bounds().contains(anchor) => {
+                            Some(mesh.calc_bounds())
+                        }
+                        _ => None,
+                    })
+                    .expect("header icon");
+                assert!(
+                    (icon.center().y - center).abs() <= 1. / scale,
+                    "{icon:?} {search_box:?}"
+                );
+            }
+
+            let pointer = hint.center();
+            for pressed in [true, false] {
+                frame(vec![
+                    egui::Event::PointerMoved(pointer),
+                    egui::Event::PointerButton {
+                        pos: pointer,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]);
+            }
+            let focused = frame(Vec::new());
+            let cursor_stroke = ctx.global_style().visuals.text_cursor.stroke;
+            let cursor = focused
+                .shapes
+                .iter()
+                .find_map(|shape| match shape.shape {
+                    egui::Shape::LineSegment { points, stroke }
+                        if stroke == cursor_stroke && search_box.contains(points[0]) =>
+                    {
+                        Some(egui::Rect::from_two_pos(points[0], points[1]))
+                    }
+                    _ => None,
+                })
+                .expect("painted search caret");
+            assert!(
+                (cursor.center().y - center).abs() <= 1.,
+                "{cursor:?} {search_box:?}"
+            );
+            frame(vec![egui::Event::Text("搜索设置".to_owned())]);
+            let filled = frame(Vec::new());
+            let value = painted_text(&filled, "搜索设置").visual_bounding_rect();
+            // Native text editing snaps its origin to device pixels separately from the hint atom.
+            let one_pixel = 1.01 / scale;
+            assert!(
+                (value.center().y - hint.center().y).abs() <= one_pixel,
+                "{value:?} {hint:?}"
+            );
+            assert!(
+                (value.left() - hint.left()).abs() <= one_pixel,
+                "{value:?} {hint:?}"
+            );
+
+            let selected = frame(vec![egui::Event::Key {
+                key: egui::Key::A,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            }]);
+            let row = &painted_text(&selected, "搜索设置").galley.rows[0];
+            assert!(row
+                .visuals
+                .mesh
+                .vertices
+                .iter()
+                .any(|vertex| vertex.color == ctx.global_style().visuals.selection.bg_fill));
+            assert_eq!(settings.query, "搜索设置");
+        }
+    }
+
+    #[test]
+    fn serial_preferences_center_labels_with_their_controls() {
+        let ctx = egui::Context::default();
+        crate::setup_custom_fonts(&ctx);
+        let state = GlobalState::default();
+        let (tx, _rx) = flume::unbounded();
+        let mut settings = SettingsModule {
+            category: Category::Serial,
+            ..Default::default()
+        };
+        let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1040., 660.));
+        render(&ctx, &mut settings, &state, &tx, window, Vec::new());
+        let output = render(&ctx, &mut settings, &state, &tx, window, Vec::new());
+        let centers = |text| {
+            painted_text(&output, text)
+                .visual_bounding_rect()
+                .center()
+                .y
+        };
+        let formats: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == "UTF-8" => {
+                    Some(text.visual_bounding_rect().center().y)
+                }
+                _ => None,
+            })
+            .collect();
+        let switches: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Circle(circle)
+                    if circle.radius == 7. && circle.fill == egui::Color32::WHITE =>
+                {
+                    Some(circle.center.y)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(formats.len(), 2);
+        assert_eq!(switches.len(), 3);
+        for (text, center) in [
+            "接收格式",
+            "发送格式",
+            "显示时间戳",
+            "自动滚动",
+            "追加 CRLF",
+        ]
+        .into_iter()
+        .zip(formats.into_iter().chain(switches))
+        {
+            let text_center = centers(text);
+            assert!(
+                (text_center - center).abs() <= 1.5,
+                "{text}: {text_center} vs. {center}"
+            );
+        }
+    }
 
     #[test]
     fn settings_keep_navigation_beside_the_content_at_both_window_sizes() {
@@ -812,6 +1022,24 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    fn painted_text<'a>(output: &'a egui::FullOutput, value: &str) -> &'a egui::epaint::TextShape {
+        output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text)
+                    if text.galley.job.text == value
+                        && shape
+                            .clip_rect
+                            .contains(text.visual_bounding_rect().center()) =>
+                {
+                    Some(text)
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("找不到绘制文本 {value}"))
     }
 
     fn modal_rect(shape: &egui::Shape, theme: &ThemeConfig) -> Option<egui::Rect> {

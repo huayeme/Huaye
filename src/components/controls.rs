@@ -10,6 +10,22 @@ pub fn line(t: &ThemeConfig) -> Stroke {
     Stroke::new(1.0, t.text_color.gamma_multiply(0.10))
 }
 
+pub fn singleline<'a>(
+    text: &'a mut String,
+    font: FontId,
+    hint: Option<&str>,
+) -> egui::TextEdit<'a> {
+    // The default egui theme overrides TextEdit's single-line alignment with top alignment.
+    let edit = egui::TextEdit::singleline(text)
+        .align(Align2::LEFT_CENTER)
+        .font(font.clone());
+    if let Some(hint) = hint {
+        edit.hint_text(egui::RichText::new(hint).font(font))
+    } else {
+        edit
+    }
+}
+
 pub fn modal(id: egui::Id, t: &ThemeConfig) -> egui::Modal {
     let [r, g, b, _] = t.title_bg_color.to_srgba_unmultiplied();
     egui::Modal::new(id)

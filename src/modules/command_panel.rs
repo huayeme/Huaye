@@ -239,10 +239,13 @@ impl CommandPanel {
                             ui.horizontal(|ui| {
                                 ui.label("名称");
                                 ui.add(
-                                    egui::TextEdit::singleline(&mut draft.name)
-                                        .char_limit(96)
-                                        .hint_text("命令名称")
-                                        .desired_width(f32::INFINITY),
+                                    controls::singleline(
+                                        &mut draft.name,
+                                        egui::TextStyle::Body.resolve(ui.style()),
+                                        Some("命令名称"),
+                                    )
+                                    .char_limit(96)
+                                    .desired_width(f32::INFINITY),
                                 );
                             });
                             ui.horizontal(|ui| {
