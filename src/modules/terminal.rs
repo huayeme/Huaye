@@ -1355,6 +1355,83 @@ mod tests {
     use super::*;
 
     #[test]
+    fn minimum_window_and_docked_workspace_keep_the_main_controls_visible() {
+        use crate::components::three_panel::{minimum_workbench_width, SplitterLabels};
+        use crate::core::theme::{MIN_VISUAL_HEIGHT, MIN_VISUAL_WIDTH};
+
+        let theme = ThemeConfig::default();
+        let height =
+            MIN_VISUAL_HEIGHT - theme.title_bar_height as f32 - 42. - 3. * theme.ui_spacing;
+        for width in [
+            MIN_VISUAL_WIDTH - 2. * theme.ui_spacing,
+            minimum_workbench_width(theme.ui_spacing),
+        ] {
+            let ctx = egui::Context::default();
+            crate::setup_custom_fonts(&ctx);
+            let (tx, _) = flume::unbounded();
+            let mut terminal = Terminal {
+                selected_port: "COM7".to_owned(),
+                rx_display_mode: DisplayMode::Hex,
+                ..Default::default()
+            };
+            terminal.rx_buffer.push(Packet::data(
+                chrono::Local::now(),
+                vec![0xAF, 0x02, 0xBE],
+                false,
+            ));
+            terminal.rx_dirty = true;
+            terminal.refresh_rx_display();
+            let mut layout = ThreePanelLayout::new(
+                0.25,
+                0.2,
+                SplitterLabels {
+                    a_min: "",
+                    a_max: "",
+                    c_min: "",
+                    c_max: "",
+                },
+            );
+            let mut render = || {
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(width, height),
+                        )),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        controls::apply_theme(ui, &theme);
+                        terminal.show_workbench(ui, &theme, &tx, &mut layout);
+                    },
+                );
+                output.textures_delta.clear();
+                output
+            };
+            render();
+            let output = render();
+            for label in [
+                "COM7",
+                "115200",
+                "打开串口",
+                "收发记录",
+                "AF 02 BE",
+                "数据发送",
+                "发送",
+            ] {
+                assert!(
+                    output.shapes.iter().any(|shape| matches!(
+                        &shape.shape,
+                        egui::Shape::Text(text) if text.galley.job.text == label
+                            && shape.clip_rect.contains_rect(text.visual_bounding_rect())
+                    )),
+                    "workbench width {width}: {label}",
+                );
+            }
+        }
+    }
+
+    #[test]
     fn serial_configuration_centers_labels_next_to_values_at_larger_sizes() {
         for (size, scale) in [(14, 1.), (20, 1.25)] {
             let ctx = egui::Context::default();

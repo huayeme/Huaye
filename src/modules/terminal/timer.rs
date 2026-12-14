@@ -395,7 +395,9 @@ impl Terminal {
                 });
             ui.separator();
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                let save = ui.button("保存任务").clicked();
+                let save = ui
+                    .add(controls::filled_button("保存任务", t.logo_color))
+                    .clicked();
                 if ui.button("取消").clicked() {
                     ui.close();
                 }

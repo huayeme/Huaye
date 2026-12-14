@@ -4,8 +4,10 @@ use serde::{Deserialize, Serialize};
 // ==========================================
 // 窗口与控件常量
 // ==========================================
-pub const MIN_VISUAL_WIDTH: f32 = 320.0;
-pub const MIN_VISUAL_HEIGHT: f32 = 240.0;
+pub const MIN_VISUAL_WIDTH: f32 = 800.0;
+pub const MIN_VISUAL_HEIGHT: f32 = 560.0;
+pub const DEFAULT_VISUAL_WIDTH: f32 = 1000.0;
+pub const DEFAULT_VISUAL_HEIGHT: f32 = 620.0;
 pub const SHADOW_MARGIN: f32 = 16.0;
 
 pub const RESIZE_EDGE_WIDTH: f32 = 6.0;

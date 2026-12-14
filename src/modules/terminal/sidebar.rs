@@ -1,5 +1,5 @@
 use super::{CommandAction, Terminal};
-use crate::components::{controls, icons::Icon};
+use crate::components::{controls, icons::Icon, three_panel::minimum_workbench_width};
 use crate::core::{events::AppEvent, theme::ThemeConfig};
 use eframe::egui::{self, pos2, vec2, Align, Color32, Rect, Stroke, Ui};
 use flume::Sender;
@@ -29,7 +29,10 @@ impl Tool {
 pub(super) fn panel_rect(area: Rect, spacing: f32) -> (Rect, bool) {
     let width = (area.width() * 0.26).clamp(272., 330.).min(area.width());
     let rect = Rect::from_min_max(pos2(area.right() - width, area.top()), area.max);
-    (rect, area.width() - width - spacing < 530.)
+    (
+        rect,
+        area.width() - width - spacing < minimum_workbench_width(spacing),
+    )
 }
 
 fn title_tool_layout(area: Rect) -> (bool, [Rect; TITLE_TOOL_COUNT]) {
@@ -350,7 +353,7 @@ mod tests {
         let mut render = |events| {
             let mut frame = ctx.run_ui(
                 egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(680., 540.))),
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800., 560.))),
                     events,
                     ..Default::default()
                 },
@@ -373,7 +376,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("找不到 {label}"))
         };
         let pos = center("关闭串口");
-        assert!(center("定时发送").x > 408.);
+        assert!(center("定时发送").x > 528.);
         let pointer = |pressed| egui::Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,
@@ -389,15 +392,15 @@ mod tests {
 
     #[test]
     fn sidebar_docks_only_when_the_workbench_has_room() {
-        for width in [296., 480., 720., 813., 814., 960., 1256., 1920.] {
+        for width in [776., 873., 874., 960., 1256., 1920.] {
             let area = Rect::from_min_size(pos2(12., 62.), vec2(width, 420.));
             let (panel, overlay) = panel_rect(area, 12.);
             assert!(area.contains_rect(panel));
             assert_eq!(panel.right(), area.right());
             assert_eq!(panel.height(), area.height());
-            assert_eq!(overlay, width < 814.);
+            assert_eq!(overlay, width < 874.);
             if !overlay {
-                assert!(panel.left() - area.left() - 12. >= 530.);
+                assert!(panel.left() - area.left() - 12. >= minimum_workbench_width(12.));
             }
         }
     }

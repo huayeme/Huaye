@@ -211,6 +211,19 @@ pub fn modal(id: egui::Id, t: &ThemeConfig) -> egui::Modal {
         )
 }
 
+pub fn filled_button(label: impl Into<String>, fill: Color32) -> egui::Button<'static> {
+    let fill = fill.to_opaque();
+    let rgb = egui::Rgba::from(fill);
+    let luminance = 0.2126 * rgb.r() + 0.7152 * rgb.g() + 0.0722 * rgb.b();
+    // 选取与底色对比度更高的黑色或白色。
+    let foreground = if luminance > 0.179 {
+        Color32::BLACK
+    } else {
+        Color32::WHITE
+    };
+    egui::Button::new(RichText::new(label).color(foreground)).fill(fill)
+}
+
 pub const TOOL_SIZE: f32 = 27.;
 
 pub fn tool(

@@ -36,8 +36,8 @@ fn main() -> Result<(), eframe::Error> {
         .with_transparent(true)
         .with_visible(false)
         .with_inner_size([
-            core::theme::MIN_VISUAL_WIDTH + core::theme::SHADOW_MARGIN * 2.0,
-            core::theme::MIN_VISUAL_HEIGHT + core::theme::SHADOW_MARGIN * 2.0,
+            core::theme::DEFAULT_VISUAL_WIDTH + core::theme::SHADOW_MARGIN * 2.0,
+            core::theme::DEFAULT_VISUAL_HEIGHT + core::theme::SHADOW_MARGIN * 2.0,
         ])
         .with_min_inner_size([
             core::theme::MIN_VISUAL_WIDTH + core::theme::SHADOW_MARGIN * 2.0,
@@ -82,8 +82,30 @@ fn setup_custom_fonts(ctx: &egui::Context) {
         vec.insert(0, "harmony".to_owned());
     }
     if let Some(vec) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
-        vec.insert(0, "harmony".to_owned());
+        vec.push("harmony".to_owned());
     }
 
     ctx.set_fonts(fonts);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_digits_and_separators_have_the_same_advance() {
+        let ctx = egui::Context::default();
+        setup_custom_fonts(&ctx);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let font = egui::FontId::monospace(14.);
+            ui.fonts_mut(|fonts| {
+                let cell = fonts.glyph_width(&font, '0');
+                assert!(cell > 0.);
+                for character in "123456789ABCDEF []:>. ".chars() {
+                    assert_eq!(fonts.glyph_width(&font, character), cell, "{character:?}");
+                }
+            });
+        });
+        output.textures_delta.clear();
+    }
 }

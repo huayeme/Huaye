@@ -174,7 +174,7 @@ impl CommandPanel {
                 });
             });
             ui.separator();
-            let button = match &mut dialog {
+            let (button, fill) = match &mut dialog {
                 Dialog::Edit { draft, .. } => {
                     controls::scroll_area(egui::ScrollArea::vertical())
                         .id_salt("command-editor")
@@ -221,16 +221,16 @@ impl CommandPanel {
                                 controls::multiline(&mut draft.content, t, hint).desired_rows(4),
                             );
                         });
-                    "保存"
+                    ("保存", t.logo_color)
                 }
                 Dialog::Remove { name, .. } => {
                     ui.label(format!("删除命令「{name}」？"));
-                    "确认删除"
+                    ("确认删除", t.btn_close_bg)
                 }
             };
             ui.separator();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let apply = ui.button(button).clicked();
+                let apply = ui.add(controls::filled_button(button, fill)).clicked();
                 if ui.button("取消").clicked() {
                     ui.close();
                 }

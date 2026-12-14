@@ -1,6 +1,13 @@
 use crate::core::events::AppEvent;
 use eframe::egui;
 
+const MIN_CONNECTION_WIDTH: f32 = 228.;
+const MIN_DATA_WIDTH: f32 = 350.;
+
+pub fn minimum_workbench_width(spacing: f32) -> f32 {
+    MIN_CONNECTION_WIDTH + MIN_DATA_WIDTH + spacing
+}
+
 pub struct SplitterLabels {
     pub a_min: &'static str,
     pub a_max: &'static str,
@@ -54,12 +61,10 @@ impl ThreePanelLayout {
             .min(total_rect.height() / 3.0);
 
         let max_a_width = (total_rect.width() - safe_spacing).max(0.0);
-        let mut a_width = max_a_width * self.left_ratio;
-        // 维持原有比例，在小窗下为串口字段和发送按钮留出可用空间。
-        let min_a = (max_a_width * 0.2).max(208.0_f32.min(max_a_width * 0.41));
-        let min_bc = (max_a_width * 0.3).max(300.0_f32.min(max_a_width * 0.56));
+        let min_a = (max_a_width * 0.2).max(MIN_CONNECTION_WIDTH.min(max_a_width * 0.41));
+        let min_bc = (max_a_width * 0.3).max(MIN_DATA_WIDTH.min(max_a_width * 0.61));
         let a_max_allowed = (max_a_width - min_bc).max(min_a);
-        a_width = a_width.clamp(min_a, a_max_allowed);
+        let a_width = (max_a_width * self.left_ratio).clamp(min_a, a_max_allowed);
 
         let max_c_height = (total_rect.height() - safe_spacing).max(0.0);
         let mut c_height = max_c_height * self.bottom_ratio;

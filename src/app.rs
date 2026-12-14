@@ -217,6 +217,16 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
+fn startup_window_size(monitor: egui::Vec2) -> egui::Vec2 {
+    let shadow = egui::Vec2::splat(SHADOW_MARGIN * 2.);
+    let preferred = egui::vec2(DEFAULT_VISUAL_WIDTH, DEFAULT_VISUAL_HEIGHT) + shadow;
+    let minimum = egui::vec2(MIN_VISUAL_WIDTH, MIN_VISUAL_HEIGHT) + shadow;
+    (monitor * 0.5 + shadow)
+        .max(preferred)
+        .min(monitor)
+        .max(minimum)
+}
+
 impl eframe::App for MyApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         egui::Rgba::TRANSPARENT.to_array()
@@ -315,10 +325,8 @@ impl eframe::App for MyApp {
 
             if let Some(size) = monitor_size {
                 if self.init_frames == 0 {
-                    let visual_target = size / 2.0;
-                    let os_target =
-                        visual_target + egui::vec2(SHADOW_MARGIN * 2.0, SHADOW_MARGIN * 2.0);
-                    let center_pos = (size - os_target) / 2.0;
+                    let os_target = startup_window_size(size);
+                    let center_pos = ((size - os_target) / 2.0).max(egui::Vec2::ZERO);
 
                     ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(os_target));
                     ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
@@ -1125,6 +1133,18 @@ impl eframe::App for MyApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_window_uses_the_workbench_minimum_and_scales_on_larger_monitors() {
+        for (monitor, window) in [
+            (egui::vec2(800., 560.), egui::vec2(832., 592.)),
+            (egui::vec2(1024., 600.), egui::vec2(1024., 600.)),
+            (egui::vec2(1920., 1080.), egui::vec2(1032., 652.)),
+            (egui::vec2(2560., 1600.), egui::vec2(1312., 832.)),
+        ] {
+            assert_eq!(startup_window_size(monitor), window);
+        }
+    }
 
     #[test]
     fn test_lerp_basic() {
