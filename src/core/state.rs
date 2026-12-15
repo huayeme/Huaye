@@ -36,9 +36,11 @@ mod tests {
 
     #[test]
     fn test_global_state_modification() {
-        let mut state = GlobalState::default();
-        state.drag_transparent_enabled = false;
-        state.version = "1.0.0".to_string();
+        let state = GlobalState {
+            drag_transparent_enabled: false,
+            version: "1.0.0".to_string(),
+            ..GlobalState::default()
+        };
 
         assert!(!state.drag_transparent_enabled);
         assert_eq!(state.version, "1.0.0");

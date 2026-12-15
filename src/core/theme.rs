@@ -39,13 +39,8 @@ pub mod color_hex {
     where
         S: Serializer,
     {
-        let hex = format!(
-            "#{:02X}{:02X}{:02X}{:02X}",
-            color.r(),
-            color.g(),
-            color.b(),
-            color.a()
-        );
+        let [r, g, b, a] = color.to_srgba_unmultiplied();
+        let hex = format!("#{r:02X}{g:02X}{b:02X}{a:02X}");
         serializer.serialize_str(&hex)
     }
 
@@ -54,7 +49,8 @@ pub mod color_hex {
         D: Deserializer<'de>,
     {
         let s = String::deserialize(deserializer)?;
-        Ok(Color32::from_hex(&s).unwrap_or(Color32::MAGENTA))
+        Color32::from_hex(&s)
+            .map_err(|_| serde::de::Error::custom("需要有效的 RGB 或 RGBA 十六进制颜色"))
     }
 }
 
@@ -117,6 +113,31 @@ pub struct ThemeConfig {
 }
 
 impl ThemeConfig {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !(0.0..=1.0).contains(&self.bg_opacity) {
+            return Err("背景透明度必须在 0～1 之间");
+        }
+        if !(0.0..=1.0).contains(&self.corner_proportion) {
+            return Err("圆角比例必须在 0～1 之间");
+        }
+        if !(0.0..=3.0).contains(&self.shadow_intensity)
+            || self.shadow_spread > 16
+            || self.shadow_blur > 64
+        {
+            return Err("阴影强度或尺寸超出有效范围");
+        }
+        if !(32..=100).contains(&self.title_bar_height)
+            || !(10..=48).contains(&self.heading_font_size)
+            || !(10..=32).contains(&self.body_font_size)
+        {
+            return Err("标题栏高度或字号超出有效范围");
+        }
+        if !(0.0..=32.0).contains(&self.ui_spacing) || self.border_thickness > 8 {
+            return Err("界面间距或边框宽度超出有效范围");
+        }
+        Ok(())
+    }
+
     pub fn panel_radius(&self) -> u8 {
         // 外层圆角沿着内层留白放大，限制增量以保留面板的直边。
         self.ui_rounding.saturating_add(self.ui_rounding.min(8))
@@ -176,7 +197,7 @@ mod tests {
     fn test_theme_default_values() {
         let default_theme = ThemeConfig::default();
         assert_eq!(default_theme.name, "极简纯白");
-        assert_eq!(default_theme.is_dark, false);
+        assert!(!default_theme.is_dark);
         assert_eq!(default_theme.title_bar_height, 50);
         assert_eq!(default_theme.ui_rounding, 8);
         assert_eq!(default_theme.corner_proportion, 0.72);
@@ -200,17 +221,21 @@ mod tests {
 
     #[test]
     fn test_theme_color_hex_invalid() {
-        // 测试解析非法的颜色格式时是否会回退到 MAGENTA
-        let json_data = r#""invalid_color""#;
-        #[derive(Deserialize)]
-        struct TestColor {
-            #[serde(with = "color_hex")]
-            color: egui::Color32,
+        assert!(
+            serde_json::from_str::<ThemeConfig>(r#"{"border_color":"invalid_color"}"#).is_err()
+        );
+    }
+
+    #[test]
+    fn translucent_theme_colors_survive_repeated_round_trips() {
+        let first: ThemeConfig =
+            serde_json::from_str(include_str!("../../strawberry_theme.json")).unwrap();
+        let mut theme = first.clone();
+        for _ in 0..5 {
+            theme = serde_json::from_str(&serde_json::to_string(&theme).unwrap()).unwrap();
         }
-        let parsed: Result<TestColor, _> =
-            serde_json::from_str(&format!(r#"{{"color": {}}}"#, json_data));
-        assert!(parsed.is_ok());
-        assert_eq!(parsed.unwrap().color, egui::Color32::MAGENTA);
+        assert_eq!(theme.border_color, first.border_color);
+        assert_eq!(theme.shadow_color, first.shadow_color);
     }
 
     #[test]
@@ -267,7 +292,7 @@ mod tests {
             serde_json::from_str(json_data).expect("Failed to parse JSON");
 
         assert_eq!(parsed_theme.name, "测试主题");
-        assert_eq!(parsed_theme.is_dark, true);
+        assert!(parsed_theme.is_dark);
         assert_eq!(parsed_theme.bg_opacity, 0.8);
         assert_eq!(parsed_theme.title_bar_height, 40);
         assert_eq!(parsed_theme.ui_rounding, 4);

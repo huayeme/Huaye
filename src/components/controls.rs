@@ -427,7 +427,15 @@ pub fn heading(ui: &mut Ui, t: &ThemeConfig, glyph: Icon, label: &str) {
     );
 }
 
-pub fn status(ui: &Ui, t: &ThemeConfig, r: Rect, hint: &str, cpu: f32, mem: u64) {
+pub fn status(
+    ui: &Ui,
+    t: &ThemeConfig,
+    r: Rect,
+    hint: &str,
+    cpu: f32,
+    mem: u64,
+    config_error: Option<&str>,
+) {
     let cy = r.center().y;
     let painter = ui.painter();
     painter.rect(
@@ -438,6 +446,7 @@ pub fn status(ui: &Ui, t: &ThemeConfig, r: Rect, hint: &str, cpu: f32, mem: u64)
         StrokeKind::Inside,
     );
     let color = match hint {
+        _ if config_error.is_some() || hint.contains("失败") => t.btn_close_bg,
         "正在通信" | "正在通信 · 自动保存中" => t.btn_max_bg,
         "正在连接..." | "正在关闭..." => t.btn_min_bg,
         _ => t.scrollbar_color,
@@ -446,7 +455,21 @@ pub fn status(ui: &Ui, t: &ThemeConfig, r: Rect, hint: &str, cpu: f32, mem: u64)
 
     let color = muted(t);
     let font = secondary_font(t);
-    let status = painter.layout_no_wrap(hint.into(), font.clone(), color);
+    let hint = if config_error.is_some() {
+        format!("{hint} · 配置未保存")
+    } else {
+        hint.to_owned()
+    };
+    let status = egui::WidgetText::from(egui::RichText::new(hint).font(font.clone())).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        (r.width() - 42.).max(0.),
+        egui::TextStyle::Body,
+    );
+    if let Some(error) = config_error {
+        ui.interact(r, ui.scope_id().with("config-save-error"), Sense::hover())
+            .on_hover_text(error);
+    }
     let status_x = r.left() + 28.;
     let status_right = status_x + status.size().x;
     paint_centered_text(painter, pos2(status_x, cy), Align::Min, status, color);

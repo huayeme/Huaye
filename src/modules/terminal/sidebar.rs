@@ -44,12 +44,12 @@ fn title_tool_layout(area: Rect) -> (bool, [Rect; TITLE_TOOL_COUNT]) {
 }
 
 impl Terminal {
-    pub(super) fn toggle_tool(&mut self, tool: Tool, tx: &Sender<AppEvent>) {
+    pub(super) fn toggle_tool(&mut self, tool: Tool) {
         if self.sidebar == Some(tool) {
             self.sidebar = None;
         } else {
             if tool == Tool::Commands {
-                self.commands.load(tx);
+                self.commands.request_load();
             } else if tool == Tool::Filter {
                 self.filters.focus_search();
             }
@@ -63,7 +63,6 @@ impl Terminal {
         t: &ThemeConfig,
         area: Rect,
         opacity: f32,
-        tx: &Sender<AppEvent>,
         settings_open: &mut bool,
     ) -> bool {
         if !area.is_positive() {
@@ -73,15 +72,12 @@ impl Terminal {
         painter.multiply_opacity(opacity);
         let (labeled, rects) = title_tool_layout(area);
         let mut hovered = false;
-        for (rect, tool) in rects.into_iter().zip(
-            [
-                Some(Tool::Filter),
-                Some(Tool::Commands),
-                Some(Tool::Timer),
-                None,
-            ]
-            .into_iter(),
-        ) {
+        for (rect, tool) in rects.into_iter().zip([
+            Some(Tool::Filter),
+            Some(Tool::Commands),
+            Some(Tool::Timer),
+            None,
+        ]) {
             let (icon, label, title) = tool.map_or((Icon::Settings, "设置", "设置"), Tool::labels);
             let center = rect.center();
             let response = ui
@@ -95,7 +91,7 @@ impl Terminal {
             if response.clicked() && !self.dialog_open() {
                 if let Some(tool) = tool {
                     if !*settings_open || self.sidebar != Some(tool) {
-                        self.toggle_tool(tool, tx);
+                        self.toggle_tool(tool);
                     }
                     *settings_open = false;
                 } else {
@@ -224,6 +220,7 @@ impl Terminal {
                                         t,
                                         self.is_open(),
                                         self.timer.has_capacity(),
+                                        tx,
                                     )
                                 }
                                 Tool::Timer => {
@@ -253,7 +250,6 @@ mod tests {
         let ctx = egui::Context::default();
         crate::setup_custom_fonts(&ctx);
         let theme = ThemeConfig::default();
-        let (tx, _) = flume::unbounded();
         let mut terminal = Terminal::default();
         let mut settings = false;
         let max_width = TITLE_LABELED_PITCH * TITLE_TOOL_COUNT as f32;
@@ -266,7 +262,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    terminal.show_tools(ui, &theme, area, 1., &tx, &mut settings);
+                    terminal.show_tools(ui, &theme, area, 1., &mut settings);
                 },
             );
             frame.textures_delta.clear();

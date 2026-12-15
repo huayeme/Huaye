@@ -5,7 +5,10 @@ use crate::core::config::DisplayMode;
 use crate::core::events::AppEvent;
 use crate::core::theme::ThemeConfig;
 use eframe::egui;
-use flume::Sender;
+use flume::{Receiver, Sender, TryRecvError};
+use std::sync::Arc;
+
+type StoreResult = Result<CommandStore, String>;
 
 pub(super) enum CommandAction {
     Fill(StoredCommand),
@@ -26,17 +29,71 @@ enum Dialog {
 
 #[derive(Default)]
 pub(super) struct CommandPanel {
-    store: Option<CommandStore>,
+    store: Option<Arc<CommandStore>>,
     dialog: Option<Dialog>,
+    pending: Option<Receiver<StoreResult>>,
+    needs_load: bool,
 }
 
 impl CommandPanel {
-    pub(super) fn load(&mut self, tx: &Sender<AppEvent>) {
-        match CommandStore::open() {
-            Ok(store) => self.store = Some(store),
-            Err(error) => {
-                self.store = None;
-                notify(tx, format!("无法加载常用命令: {error}"), true);
+    pub(super) fn request_load(&mut self) {
+        if self.pending.is_none() {
+            self.needs_load = true;
+        }
+    }
+
+    fn start_io(
+        &mut self,
+        ctx: &egui::Context,
+        task: impl FnOnce() -> StoreResult + Send + 'static,
+    ) -> Result<(), String> {
+        let (tx, rx) = flume::bounded(1);
+        let ctx = ctx.clone();
+        std::thread::Builder::new()
+            .name("comet-command-book".to_owned())
+            .spawn(move || {
+                let _ = tx.try_send(task());
+                ctx.request_repaint();
+            })
+            .map_err(|err| format!("无法启动常用命令线程: {err}"))?;
+        self.pending = Some(rx);
+        Ok(())
+    }
+
+    pub(super) fn poll_io(&mut self, tx: &Sender<AppEvent>) {
+        let Some(reply) = &self.pending else { return };
+        let result = match reply.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err("常用命令线程意外退出".to_owned()),
+        };
+        self.pending = None;
+        match result {
+            Ok(store) => {
+                self.store = Some(Arc::new(store));
+                if let Some(dialog) = self.dialog.take() {
+                    notify(
+                        tx,
+                        match dialog {
+                            Dialog::Edit { .. } => "常用命令已保存",
+                            Dialog::Remove { .. } => "常用命令已删除",
+                        },
+                        false,
+                    );
+                }
+            }
+            Err(error) => notify(tx, error, true),
+        }
+    }
+
+    pub(super) fn on_exit(&mut self) {
+        if self.dialog.is_some() {
+            if let Some(reply) = self.pending.take() {
+                match reply.recv_timeout(std::time::Duration::from_secs(2)) {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => tracing::warn!("常用命令未保存: {error}"),
+                    Err(error) => tracing::warn!("退出前未能确认常用命令保存结果: {error}"),
+                }
             }
         }
     }
@@ -51,7 +108,20 @@ impl CommandPanel {
         t: &ThemeConfig,
         connected: bool,
         can_add_timer: bool,
+        tx: &Sender<AppEvent>,
     ) -> Option<CommandAction> {
+        if std::mem::take(&mut self.needs_load) {
+            self.store = None;
+            if let Err(error) = self.start_io(ui.ctx(), || {
+                CommandStore::open().map_err(|error| format!("无法加载常用命令: {error}"))
+            }) {
+                notify(tx, error, true);
+            }
+        }
+        if self.pending.is_some() && self.dialog.is_none() {
+            ui.label("正在加载常用命令…");
+            return None;
+        }
         let Some(store) = &self.store else {
             ui.label("命令库加载失败，请检查文件后重新打开。");
             return None;
@@ -154,6 +224,12 @@ impl CommandPanel {
         t: &ThemeConfig,
         tx: &Sender<AppEvent>,
     ) {
+        if self.pending.is_some() {
+            controls::modal(egui::Id::unique("command-dialog"), t).show(ctx, |ui| {
+                ui.label("正在保存常用命令…");
+            });
+            return;
+        }
         let Some(mut dialog) = self.dialog.take() else {
             return;
         };
@@ -239,19 +315,10 @@ impl CommandPanel {
             .inner
         });
         if modal.inner {
-            match self.save_dialog(&dialog) {
-                Ok(()) => {
-                    let text = match dialog {
-                        Dialog::Edit { .. } => "常用命令已保存",
-                        Dialog::Remove { .. } => "常用命令已删除",
-                    };
-                    notify(tx, text, false);
-                }
-                Err(error) => {
-                    notify(tx, error, true);
-                    self.dialog = Some(dialog);
-                }
+            if let Err(error) = self.save_dialog(ctx, &dialog) {
+                notify(tx, error, true);
             }
+            self.dialog = Some(dialog);
         } else {
             let escape = modal.is_top_modal
                 && !modal.any_popup_open
@@ -262,25 +329,30 @@ impl CommandPanel {
         }
     }
 
-    fn save_dialog(&mut self, dialog: &Dialog) -> Result<(), String> {
-        let store = self.store.as_mut().ok_or("常用命令文件尚未加载")?;
-        let mut entries = store.entries.clone();
-        match dialog {
+    fn save_dialog(&mut self, ctx: &egui::Context, dialog: &Dialog) -> Result<(), String> {
+        let store = Arc::clone(self.store.as_ref().ok_or("常用命令文件尚未加载")?);
+        let change = match dialog {
             Dialog::Edit { index, draft } => {
                 let mut command = draft.clone();
                 command.name = command.name.trim().to_owned();
                 validate(&command)?;
-                if let Some(index) = *index {
-                    entries[index] = command;
-                } else {
-                    entries.push(command);
+                Ok((*index, command))
+            }
+            Dialog::Remove { index, .. } => Err(*index),
+        };
+        self.start_io(ctx, move || {
+            let mut store = (*store).clone();
+            let mut entries = std::mem::take(&mut store.entries);
+            match change {
+                Ok((Some(index), command)) => entries[index] = command,
+                Ok((None, command)) => entries.push(command),
+                Err(index) => {
+                    entries.remove(index);
                 }
             }
-            Dialog::Remove { index, .. } => {
-                entries.remove(*index);
-            }
-        }
-        store.save(entries)
+            store.save(entries)?;
+            Ok(store)
+        })
     }
 }
 
@@ -314,6 +386,45 @@ fn notify(tx: &Sender<AppEvent>, text: impl Into<String>, is_error: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_save_failure_keeps_the_dialog_and_draft() {
+        let mut panel = CommandPanel {
+            dialog: Some(Dialog::Edit {
+                index: None,
+                draft: StoredCommand {
+                    name: "status".into(),
+                    content: "hello".into(),
+                    format: DisplayMode::Ascii,
+                },
+            }),
+            ..CommandPanel::default()
+        };
+        let (release, resume) = flume::bounded(1);
+        let (tx, notices) = flume::bounded(1);
+        panel
+            .start_io(&egui::Context::default(), move || {
+                resume.recv().unwrap();
+                Err("保存失败".into())
+            })
+            .unwrap();
+        panel.poll_io(&tx);
+        assert!(panel.dialog_open() && panel.pending.is_some());
+        release.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while panel.pending.is_some() {
+            assert!(std::time::Instant::now() < deadline);
+            panel.poll_io(&tx);
+            std::thread::yield_now();
+        }
+        assert!(
+            matches!(&panel.dialog, Some(Dialog::Edit { draft, .. }) if draft.content == "hello")
+        );
+        assert!(matches!(
+            notices.try_recv(),
+            Ok(AppEvent::ToastRequest { is_error: true, .. })
+        ));
+    }
 
     #[test]
     fn bad_hex_cannot_be_saved() {

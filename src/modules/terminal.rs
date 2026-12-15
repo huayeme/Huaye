@@ -1,6 +1,6 @@
 use super::command_panel::{CommandAction, CommandPanel};
 use super::terminal_filter::TerminalFilters;
-use super::terminal_log::{log_lines, parse_hex, validate_hex, LogLine, Packet};
+use super::terminal_log::{parse_hex, validate_hex, LogCache, LogLine, Packet};
 use crate::components::three_panel::ThreePanelLayout;
 use crate::components::{controls, icons::Icon};
 use crate::core::capture::CaptureDirection;
@@ -12,7 +12,7 @@ use crate::core::theme::ThemeConfig;
 use eframe::egui;
 use flume::Sender;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -30,6 +30,32 @@ const COMMON_BAUD_RATES: [&str; 13] = [
     "1200", "2400", "4800", "9600", "19200", "38400", "57600", "115200", "230400", "460800",
     "921600", "1000000", "2000000",
 ];
+
+const MAX_PAYLOAD_BYTES: usize = 256 * 1024;
+
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 7] = ["B", "KB", "MB", "GB", "TB", "PB", "EB"];
+    let mut unit = 0;
+    let mut divisor = 1u64;
+    while unit + 1 < UNITS.len() && bytes / divisor >= 1_000 {
+        divisor *= 1_000;
+        unit += 1;
+    }
+    if unit == 0 {
+        return format!("{bytes} B");
+    }
+    let mut hundredths = (u128::from(bytes) * 100 + u128::from(divisor / 2)) / u128::from(divisor);
+    if hundredths >= 100_000 && unit + 1 < UNITS.len() {
+        unit += 1;
+        hundredths = 100;
+    }
+    format!(
+        "{}.{:02} {}",
+        hundredths / 100,
+        hundredths % 100,
+        UNITS[unit]
+    )
+}
 
 fn send_text_bounds(frame: egui::Rect, radius: u8, line_height: f32) -> egui::Rect {
     // 紧凑时先让出一行文字和光标的高度，再保留上下留白。
@@ -61,7 +87,20 @@ enum ConnectionState {
 struct SendDraft {
     text: String,
     format: DisplayMode,
+    append_crlf: bool,
     revision: u64,
+    accepted: Arc<AtomicUsize>,
+    total: usize,
+}
+
+impl SendDraft {
+    fn unconfirmed(&self) -> String {
+        format!(
+            "草稿未确认排空：驱动已接受 {} / {} B。重发前请确认设备已收到的数据。",
+            self.accepted.load(Ordering::Relaxed),
+            self.total
+        )
+    }
 }
 
 pub struct Terminal {
@@ -72,6 +111,9 @@ pub struct Terminal {
 
     // A区 - 配置状态
     available_ports: Vec<String>,
+    port_scan: Option<flume::Receiver<Result<Vec<String>, String>>>,
+    initial_port_scan: bool,
+    notify_port_scan: bool,
     selected_port: String,
     baud_rate_str: String,
     data_bits: serialport::DataBits,
@@ -88,6 +130,7 @@ pub struct Terminal {
     rx_buffer: RingBuffer<Packet>,
     rx_dirty: bool,
     cached_rx_lines: Vec<LogLine>,
+    log_cache: LogCache,
     filters: TerminalFilters,
     last_rx_refresh: Option<std::time::Instant>,
     is_auto_scroll: bool,
@@ -107,6 +150,7 @@ pub struct Terminal {
     connection: ConnectionState,
     capture_preferences: CapturePreferences,
     capture_active: Arc<AtomicBool>,
+    capture_failed: Arc<AtomicBool>,
     close_requested: Arc<AtomicBool>,
     bg_tx: Sender<BackgroundCommand>,
     bg_rx: EventReceiver,
@@ -123,6 +167,9 @@ impl Default for Terminal {
             omitted_rx_bytes: 0,
             omitted_tx_bytes: 0,
             available_ports: Vec::new(),
+            port_scan: None,
+            initial_port_scan: false,
+            notify_port_scan: false,
             selected_port: String::new(),
             baud_rate_str: "115200".to_string(),
             data_bits: serialport::DataBits::Eight,
@@ -137,6 +184,7 @@ impl Default for Terminal {
             rx_buffer: RingBuffer::new(5000),
             rx_dirty: false,
             cached_rx_lines: Vec::new(),
+            log_cache: LogCache::default(),
             filters: TerminalFilters::default(),
             last_rx_refresh: None,
             is_auto_scroll: true,
@@ -155,6 +203,7 @@ impl Default for Terminal {
             connection: ConnectionState::Closed,
             capture_preferences: CapturePreferences::default(),
             capture_active: Arc::new(AtomicBool::new(false)),
+            capture_failed: Arc::new(AtomicBool::new(false)),
             close_requested: Arc::new(AtomicBool::new(false)),
             bg_tx,
             bg_rx: EventReceiver::default(),
@@ -165,18 +214,15 @@ impl Default for Terminal {
 
 impl Terminal {
     pub fn new(preferences: SerialPreferences) -> Self {
-        let mut terminal = Self {
+        Self {
+            initial_port_scan: true,
             rx_display_mode: preferences.receive_format,
             tx_display_mode: preferences.send_format,
             show_timestamp: preferences.show_timestamp,
             is_auto_scroll: preferences.auto_scroll,
             add_crlf: preferences.append_crlf,
             ..Self::default()
-        };
-        if let Err(err) = terminal.refresh_ports() {
-            tracing::warn!("无法枚举串口: {err}");
         }
-        terminal
     }
 
     fn is_open(&self) -> bool {
@@ -195,15 +241,56 @@ impl Terminal {
         self.connection == ConnectionState::Closing
     }
 
-    fn refresh_ports(&mut self) -> Result<(), serialport::Error> {
-        self.available_ports = serialport::available_ports()?
-            .into_iter()
-            .map(|port| port.port_name)
-            .collect();
-        if !self.available_ports.contains(&self.selected_port) {
-            self.selected_port = self.available_ports.first().cloned().unwrap_or_default();
+    fn refresh_ports(&mut self, ctx: &egui::Context, notify: bool) -> std::io::Result<()> {
+        if self.port_scan.is_some() {
+            return Ok(());
         }
+        let (tx, rx) = flume::bounded(1);
+        let ctx = ctx.clone();
+        std::thread::Builder::new()
+            .name("comet-port-list".to_owned())
+            .spawn(move || {
+                let result = serialport::available_ports()
+                    .map(|ports| ports.into_iter().map(|port| port.port_name).collect())
+                    .map_err(|error| error.to_string());
+                let _ = tx.try_send(result);
+                ctx.request_repaint();
+            })?;
+        self.port_scan = Some(rx);
+        self.notify_port_scan = notify;
         Ok(())
+    }
+
+    pub fn poll_ports(&mut self, ctx: &egui::Context, tx: &Sender<AppEvent>) {
+        if std::mem::take(&mut self.initial_port_scan) {
+            if let Err(error) = self.refresh_ports(ctx, false) {
+                Self::error(tx, &format!("无法刷新串口：{error}"));
+            }
+        }
+        let Some(scan) = &self.port_scan else { return };
+        let result = match scan.try_recv() {
+            Ok(result) => result,
+            Err(flume::TryRecvError::Empty) => return,
+            Err(flume::TryRecvError::Disconnected) => Err("串口枚举线程已退出".to_owned()),
+        };
+        self.port_scan = None;
+        match result {
+            Ok(ports) => {
+                self.available_ports = ports;
+                if self.connection == ConnectionState::Closed
+                    && !self.available_ports.contains(&self.selected_port)
+                {
+                    self.selected_port = self.available_ports.first().cloned().unwrap_or_default();
+                }
+                if self.notify_port_scan {
+                    let _ = tx.try_send(AppEvent::ToastRequest {
+                        text: format!("检测到 {} 个串口", self.available_ports.len()),
+                        is_error: false,
+                    });
+                }
+            }
+            Err(error) => Self::error(tx, &format!("无法刷新串口：{error}")),
+        }
     }
 
     fn toggle_port(&mut self, app_tx: &Sender<AppEvent>, ctx: egui::Context) {
@@ -239,6 +326,7 @@ impl Terminal {
             Ok(worker) => {
                 self.connection = ConnectionState::Opening;
                 self.capture_active = worker.capture_active;
+                self.capture_failed = worker.capture_failed;
                 self.close_requested = worker.close_requested;
                 self.bg_tx = worker.commands;
                 self.bg_rx = worker.events;
@@ -250,6 +338,7 @@ impl Terminal {
     }
 
     pub fn handle_background_events(&mut self, app_tx: &Sender<AppEvent>) {
+        self.commands.poll_io(app_tx);
         let (events, connected) = self.bg_rx.take();
         for event in events {
             match event {
@@ -264,6 +353,7 @@ impl Terminal {
                     direction,
                     time,
                     bytes,
+                    transfer,
                 } => {
                     let sent = matches!(direction, CaptureDirection::Tx);
                     if sent {
@@ -271,7 +361,8 @@ impl Terminal {
                     } else {
                         self.rx_bytes += bytes.len() as u64;
                     }
-                    self.rx_buffer.push(Packet::data(time, bytes, sent));
+                    self.rx_buffer
+                        .push(Packet::fragment(time, bytes, sent, transfer));
                     self.rx_dirty = true;
                 }
                 BackgroundEvent::DisplayGap { rx_bytes, tx_bytes } => {
@@ -280,7 +371,11 @@ impl Terminal {
                     self.omitted_rx_bytes += rx_bytes;
                     self.omitted_tx_bytes += tx_bytes;
                     if rx_bytes != 0 {
-                        self.rx_buffer.push(Packet::SessionBoundary);
+                        self.rx_buffer.push(Packet::RxGap);
+                        self.rx_dirty = true;
+                    }
+                    if tx_bytes != 0 {
+                        self.rx_buffer.push(Packet::TxGap);
                         self.rx_dirty = true;
                     }
                 }
@@ -310,9 +405,11 @@ impl Terminal {
         self.connection = ConnectionState::Closed;
         self.timer.disconnect();
         if let Some(draft) = self.pending_draft.take() {
+            Self::error(app_tx, &draft.unconfirmed());
             if self.tx_text.is_empty() && self.draft_revision == draft.revision {
                 self.tx_text = draft.text;
                 self.tx_display_mode = draft.format;
+                self.add_crlf = draft.append_crlf;
             } else {
                 self.recoverable_drafts.push_back(draft);
             }
@@ -329,7 +426,7 @@ impl Terminal {
 
     fn rebuild_rx_cache(&mut self) {
         let (first, second) = self.rx_buffer.as_slices();
-        self.cached_rx_lines = log_lines(
+        self.cached_rx_lines = self.log_cache.render(
             first.iter().chain(second),
             self.rx_display_mode,
             self.show_timestamp,
@@ -340,37 +437,48 @@ impl Terminal {
         if self.send_pending() {
             return;
         }
-        if self.queue_payload(&self.tx_text, self.tx_display_mode, true, app_tx) {
+        let accepted = Arc::new(AtomicUsize::new(0));
+        if let Some(total) = self.queue_payload(
+            &self.tx_text,
+            self.tx_display_mode,
+            Some(Arc::clone(&accepted)),
+            app_tx,
+        ) {
             self.pending_draft = Some(SendDraft {
                 text: std::mem::take(&mut self.tx_text),
                 format: self.tx_display_mode,
+                append_crlf: self.add_crlf,
                 revision: self.draft_revision,
+                accepted,
+                total,
             });
         }
     }
 
     fn send_payload(&self, content: &str, format: DisplayMode, app_tx: &Sender<AppEvent>) -> bool {
-        self.queue_payload(content, format, false, app_tx)
+        self.queue_payload(content, format, None, app_tx).is_some()
     }
 
     fn queue_payload(
         &self,
         content: &str,
         format: DisplayMode,
-        editor: bool,
+        editor: Option<Arc<AtomicUsize>>,
         app_tx: &Sender<AppEvent>,
-    ) -> bool {
+    ) -> Option<usize> {
         if !self.is_open() {
-            return false;
+            return None;
         }
         let bytes = match Self::decode_payload(content, format, self.add_crlf) {
             Ok(bytes) => bytes,
             Err(error) => {
                 Self::error(app_tx, error);
-                return false;
+                return None;
             }
         };
+        let total = bytes.len();
         self.queue_command(BackgroundCommand::Send { bytes, editor }, app_tx)
+            .then_some(total)
     }
 
     fn queue_command(&self, command: BackgroundCommand, app_tx: &Sender<AppEvent>) -> bool {
@@ -387,7 +495,17 @@ impl Terminal {
         }
     }
 
-    fn validate_payload(content: &str, format: DisplayMode) -> Result<(), &'static str> {
+    pub(super) fn validate_payload(content: &str, format: DisplayMode) -> Result<(), &'static str> {
+        let oversized = match format {
+            DisplayMode::Ascii => content.len() > MAX_PAYLOAD_BYTES,
+            DisplayMode::Hex => {
+                content.len() > MAX_PAYLOAD_BYTES * 4
+                    || content.bytes().filter(u8::is_ascii_hexdigit).count() > MAX_PAYLOAD_BYTES * 2
+            }
+        };
+        if oversized {
+            return Err("发送内容最多 256 KiB（HEX 按解码后的字节计算，输入最多 1 MiB）");
+        }
         match format {
             DisplayMode::Ascii if content.is_empty() => Err("请输入发送内容"),
             DisplayMode::Hex if content.trim().is_empty() => Err("请输入 HEX 数据"),
@@ -401,13 +519,11 @@ impl Terminal {
         format: DisplayMode,
         append_crlf: bool,
     ) -> Result<Vec<u8>, &'static str> {
+        Self::validate_payload(content, format)?;
         let mut bytes = match format {
             DisplayMode::Ascii => content.as_bytes().to_vec(),
             DisplayMode::Hex => parse_hex(content)?,
         };
-        if bytes.is_empty() {
-            return Self::validate_payload(content, format).map(|()| bytes);
-        }
         if append_crlf {
             bytes.extend_from_slice(b"\r\n");
         }
@@ -431,6 +547,7 @@ impl Terminal {
             if let Some(draft) = self.recoverable_drafts.pop_front() {
                 self.tx_text = draft.text;
                 self.tx_display_mode = draft.format;
+                self.add_crlf = draft.append_crlf;
                 self.note_draft_edit();
             }
         }
@@ -445,8 +562,14 @@ impl Terminal {
 
     pub fn status_bar_hint(&self) -> &'static str {
         match self.connection {
+            ConnectionState::Closed if self.capture_failed.load(Ordering::Relaxed) => {
+                "串口未连接 · 上次自动保存失败"
+            }
             ConnectionState::Closed => "串口未连接",
             ConnectionState::Opening => "正在连接...",
+            ConnectionState::Open if self.capture_failed.load(Ordering::Relaxed) => {
+                "正在通信 · 自动保存失败"
+            }
             ConnectionState::Open if self.capture_active.load(Ordering::Relaxed) => {
                 "正在通信 · 自动保存中"
             }
@@ -457,6 +580,7 @@ impl Terminal {
 
     pub fn on_exit(&mut self) {
         self.close_requested.store(true, Ordering::Relaxed);
+        self.commands.on_exit();
         serial::wait_for_workers(&mut self.workers);
     }
 
@@ -532,7 +656,11 @@ impl Terminal {
             }
             let port_menu = |ui: &mut egui::Ui, terminal: &mut Self, width: f32| {
                 let port = if terminal.selected_port.is_empty() {
-                    "无设备"
+                    if terminal.port_scan.is_some() {
+                        "正在刷新…"
+                    } else {
+                        "无设备"
+                    }
                 } else {
                     terminal.selected_port.as_str()
                 };
@@ -551,15 +679,15 @@ impl Terminal {
                     });
             };
             let refresh = |ui: &mut egui::Ui, terminal: &mut Self| {
-                if controls::tool(ui, t, Icon::Refresh, "刷新串口", None).clicked() {
-                    match terminal.refresh_ports() {
-                        Ok(()) => {
-                            let _ = tx.try_send(AppEvent::ToastRequest {
-                                text: format!("检测到 {} 个串口", terminal.available_ports.len()),
-                                is_error: false,
-                            });
-                        }
-                        Err(error) => Self::error(tx, &format!("无法刷新串口（{error}）")),
+                let scanning = terminal.port_scan.is_some();
+                let response = ui
+                    .add_enabled_ui(!scanning, |ui| {
+                        controls::tool(ui, t, Icon::Refresh, "刷新串口", None)
+                    })
+                    .inner;
+                if response.on_disabled_hover_text("正在刷新串口…").clicked() {
+                    if let Err(error) = terminal.refresh_ports(ui.ctx(), true) {
+                        Self::error(tx, &format!("无法刷新串口：{error}"));
                     }
                 }
             };
@@ -640,15 +768,22 @@ impl Terminal {
         ui.spacing_mut().interact_size.y = controls::SWITCH_ROW_HEIGHT;
         ui.spacing_mut().item_spacing.y = 7.;
         ui.horizontal(|ui| controls::heading(ui, t, Icon::Down, "接收设置"));
-        if controls::switch(ui, t, width, "显示时间戳", &mut self.show_timestamp).changed() {
-            self.rx_dirty = true;
-        }
+        ui.add_enabled_ui(!self.paused, |ui| {
+            if controls::switch(ui, t, width, "显示时间戳", &mut self.show_timestamp)
+                .on_disabled_hover_text("继续显示后可调整时间戳")
+                .changed()
+            {
+                self.rx_dirty = true;
+            }
+        });
         if controls::switch(ui, t, width, "自动滚动", &mut self.is_auto_scroll).changed() {
             self.rx_follow_pending = self.is_auto_scroll;
         }
         ui.separator();
         ui.horizontal(|ui| controls::heading(ui, t, Icon::Up, "发送设置"));
-        controls::switch(ui, t, width, "追加 CRLF", &mut self.add_crlf);
+        if controls::switch(ui, t, width, "追加 CRLF", &mut self.add_crlf).changed() {
+            self.note_draft_edit();
+        }
         ui.separator();
         ui.horizontal(|ui| controls::heading(ui, t, Icon::Chart, "传输统计"));
         for (kind, color, key, bytes) in [
@@ -665,7 +800,8 @@ impl Terminal {
                 kind.paint(ui.painter(), r.center(), 15., color);
                 label(ui, key);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(format!("{bytes} B"))
+                    ui.label(format_bytes(bytes))
+                        .on_hover_text(format!("{bytes} B"))
                 });
             });
         }
@@ -800,6 +936,21 @@ impl Terminal {
         }
     }
 
+    fn clear_records(&mut self) {
+        self.rx_buffer.clear();
+        self.cached_rx_lines.clear();
+        self.log_cache = LogCache::default();
+        self.rx_bytes = 0;
+        self.tx_bytes = 0;
+        self.omitted_rx_bytes = 0;
+        self.omitted_tx_bytes = 0;
+        self.rx_dirty = false;
+        self.rx_search_position = false;
+        self.rx_follow_pending = false;
+        self.filters.invalidate();
+        self.filters.refresh(&self.cached_rx_lines);
+    }
+
     fn receive(&mut self, ui: &mut egui::Ui, t: &ThemeConfig, tx: &Sender<AppEvent>) {
         let w = ui.available_width();
         self.filters.refresh(&self.cached_rx_lines);
@@ -819,15 +970,9 @@ impl Terminal {
                     ui.spacing_mut().item_spacing.x = 3.;
                 }
                 if controls::tool(ui, t, Icon::Trash, "清空收发记录", None).clicked()
-                    && !self.rx_buffer.is_empty()
+                    && (!self.rx_buffer.is_empty() || self.rx_bytes != 0 || self.tx_bytes != 0)
                 {
-                    self.rx_buffer.clear();
-                    self.cached_rx_lines.clear();
-                    self.omitted_rx_bytes = 0;
-                    self.omitted_tx_bytes = 0;
-                    self.rx_dirty = false;
-                    self.filters.invalidate();
-                    self.filters.refresh(&self.cached_rx_lines);
+                    self.clear_records();
                     let _ = tx.try_send(AppEvent::ToastRequest {
                         text: "已清空收发记录".to_owned(),
                         is_error: false,
@@ -875,13 +1020,25 @@ impl Terminal {
                 if w >= 290. {
                     ui.separator();
                 }
-                if w >= 176. && Self::mode(ui, t, &mut self.rx_display_mode) {
+                if w >= 176.
+                    && ui
+                        .add_enabled_ui(!self.paused, |ui| {
+                            Self::mode(ui, t, &mut self.rx_display_mode)
+                        })
+                        .inner
+                {
                     self.rx_dirty = true;
                     self.refresh_rx_display();
                 }
             });
         });
-        if w < 176. && Self::mode(ui, t, &mut self.rx_display_mode) {
+        if w < 176.
+            && ui
+                .add_enabled_ui(!self.paused, |ui| {
+                    Self::mode(ui, t, &mut self.rx_display_mode)
+                })
+                .inner
+        {
             self.rx_dirty = true;
             self.refresh_rx_display();
         }
@@ -893,12 +1050,17 @@ impl Terminal {
                 controls::secondary(
                     t,
                     format!(
-                        "界面繁忙时已省略收发记录 · 接收 {} B · 发送 {} B",
-                        self.omitted_rx_bytes, self.omitted_tx_bytes
+                        "界面繁忙时已省略收发记录 · 接收 {} · 发送 {}",
+                        format_bytes(self.omitted_rx_bytes),
+                        format_bytes(self.omitted_tx_bytes)
                     ),
                 )
                 .color(t.logo_color),
-            );
+            )
+            .on_hover_text(format!(
+                "接收 {} B · 发送 {} B",
+                self.omitted_rx_bytes, self.omitted_tx_bytes
+            ));
         }
         self.filters.refresh(&self.cached_rx_lines);
         self.rx_follow_pending |=
@@ -998,9 +1160,12 @@ impl Terminal {
                 let mut clip = ui.clip_rect();
                 clip.max -= egui::Vec2::splat(f32::from(controls::SCROLL_INSET));
                 ui.shrink_clip_rect(clip);
+                self.filters
+                    .prepare_regex_highlights(&self.cached_rx_lines, rows.clone());
+                let viewport_start = rows.start;
                 for i in rows {
                     let line = &self.cached_rx_lines[self.filters.visible[i]];
-                    ui.add(self.filters.label(i, line, t));
+                    ui.add(self.filters.label(i, line, t, viewport_start));
                 }
             });
         }
@@ -1190,7 +1355,11 @@ impl Terminal {
                         let restore =
                             ui.add_enabled(can_restore, egui::Button::new("恢复草稿").small());
                         if restore
-                            .on_hover_text("恢复发送失败的原草稿")
+                            .on_hover_text(
+                                self.recoverable_drafts
+                                    .front()
+                                    .map_or_else(String::new, SendDraft::unconfirmed),
+                            )
                             .on_disabled_hover_text("请先复制并清空当前草稿")
                             .clicked()
                         {
@@ -1261,7 +1430,7 @@ impl Terminal {
                 self.send_payload(&command.content, command.format, tx);
             }
             Some(CommandAction::Timer(command)) => {
-                self.timer.from_command(command, self.add_crlf);
+                self.timer.edit_new_from_command(command, self.add_crlf);
             }
             None => {}
         }
@@ -1470,7 +1639,7 @@ mod tests {
     }
 
     fn queue_data(events: &serial::EventSender, direction: CaptureDirection, bytes: &[u8]) {
-        assert!(events.data(direction, chrono::Local::now(), bytes));
+        assert!(events.data(direction, chrono::Local::now(), bytes, None));
     }
 
     #[test]
@@ -1488,7 +1657,7 @@ mod tests {
         terminal.connection = ConnectionState::Open;
         assert!(terminal.send_payload("01 FE", DisplayMode::Hex, &app_tx));
         assert!(
-            matches!(rx.try_recv(), Ok(BackgroundCommand::Send { bytes, editor: false }) if bytes == [0x01, 0xFE, 13, 10])
+            matches!(rx.try_recv(), Ok(BackgroundCommand::Send { bytes, editor: None }) if bytes == [0x01, 0xFE, 13, 10])
         );
         assert_eq!(terminal.tx_text, "未发送草稿");
         assert_eq!(terminal.tx_bytes, 0);
@@ -1524,7 +1693,7 @@ mod tests {
         let frozen: Vec<_> = terminal
             .cached_rx_lines
             .iter()
-            .map(|line| line.text.clone())
+            .map(|line| line.text.as_ref().clone())
             .collect();
 
         terminal.paused = true;
@@ -1676,7 +1845,7 @@ mod tests {
         term.send_data(&tx);
         let Ok(BackgroundCommand::Send {
             bytes,
-            editor: true,
+            editor: Some(_),
         }) = receiver.try_recv()
         else {
             panic!("未发送数据")
@@ -1724,8 +1893,8 @@ mod tests {
         assert_eq!(terminal.omitted_rx_bytes, 4);
         assert_eq!(terminal.omitted_tx_bytes, 3);
         let lines = &terminal.cached_rx_lines;
-        assert_eq!(lines[lines.len() - 2].text, "left");
-        assert_eq!(lines[lines.len() - 1].text, "right");
+        assert_eq!(lines[lines.len() - 2].text.as_str(), "left");
+        assert_eq!(lines[lines.len() - 1].text.as_str(), "right");
     }
 
     #[test]
@@ -1782,6 +1951,7 @@ mod tests {
             connection: ConnectionState::Open,
             tx_text: String::from("01 FE"),
             tx_display_mode: DisplayMode::Hex,
+            add_crlf: true,
             bg_tx: commands,
             bg_rx: event_rx,
             ..Terminal::default()
@@ -1792,6 +1962,7 @@ mod tests {
         assert_eq!(command_rx.len(), 1);
         terminal.tx_text = String::from("new draft");
         terminal.tx_display_mode = DisplayMode::Ascii;
+        terminal.add_crlf = false;
         terminal.note_draft_edit();
         assert!(events.control(BackgroundEvent::Closed(Some(String::from("写入错误")))));
         terminal.handle_background_events(&app_tx);
@@ -1800,10 +1971,12 @@ mod tests {
         assert!(terminal.has_recoverable_draft());
         terminal.restore_draft();
         assert_eq!(terminal.tx_text, "new draft");
+        assert!(!terminal.add_crlf);
         terminal.tx_text.clear();
         terminal.restore_draft();
         assert_eq!(terminal.tx_text, "01 FE");
         assert_eq!(terminal.tx_display_mode, DisplayMode::Hex);
+        assert!(terminal.add_crlf);
         assert!(!terminal.has_recoverable_draft());
     }
 
@@ -1831,6 +2004,74 @@ mod tests {
         assert!(!terminal.has_recoverable_draft());
         assert_eq!(terminal.tx_text, "01 FE");
         assert_eq!(terminal.tx_display_mode, DisplayMode::Hex);
+    }
+
+    #[test]
+    fn port_scan_preserves_selection_if_still_available() {
+        let (sender, receiver) = flume::bounded(1);
+        let mut term = Terminal {
+            selected_port: "COM9".into(),
+            port_scan: Some(receiver),
+            ..Terminal::default()
+        };
+        let (tx, _notices) = flume::unbounded();
+        sender
+            .try_send(Ok(vec!["COM8".into(), "COM9".into()]))
+            .unwrap();
+        term.poll_ports(&egui::Context::default(), &tx);
+        assert_eq!(term.selected_port, "COM9");
+        assert_eq!(term.available_ports.len(), 2);
+        assert!(term.port_scan.is_none());
+    }
+
+    #[test]
+    fn byte_units_use_decimal_boundaries() {
+        assert_eq!(format_bytes(999), "999 B");
+        assert_eq!(format_bytes(1_500), "1.50 KB");
+        assert_eq!(format_bytes(999_999), "1.00 MB");
+        assert_eq!(format_bytes(1_000_000_000), "1.00 GB");
+        assert_eq!(format_bytes(12_500_000_000_000), "12.50 TB");
+        assert_eq!(format_bytes(u64::MAX), "18.45 EB");
+    }
+
+    #[test]
+    fn clear_resets_counts_and_omissions_even_without_visible_rows() {
+        let mut term = Terminal {
+            rx_bytes: 20,
+            tx_bytes: 10,
+            omitted_rx_bytes: 20,
+            ..Terminal::default()
+        };
+        term.clear_records();
+        assert_eq!(
+            (
+                term.rx_bytes,
+                term.tx_bytes,
+                term.omitted_rx_bytes,
+                term.omitted_tx_bytes
+            ),
+            (0, 0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn payload_limit_is_checked_before_queueing() {
+        assert!(Terminal::decode_payload(
+            &"a".repeat(MAX_PAYLOAD_BYTES + 1),
+            DisplayMode::Ascii,
+            false
+        )
+        .is_err());
+        assert!(Terminal::decode_payload(
+            &"AB ".repeat(MAX_PAYLOAD_BYTES + 1),
+            DisplayMode::Hex,
+            false
+        )
+        .is_err());
+        assert!(
+            Terminal::decode_payload(&"a".repeat(MAX_PAYLOAD_BYTES), DisplayMode::Ascii, true)
+                .is_ok()
+        );
     }
 
     #[test]

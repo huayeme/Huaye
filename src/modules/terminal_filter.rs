@@ -217,6 +217,8 @@ struct SearchHit {
 struct RecordMatches {
     visible: bool,
     search: Vec<Range<usize>>,
+    search_window: Option<(usize, usize)>,
+    bytes: usize,
     included_by: u8,
 }
 
@@ -228,6 +230,8 @@ pub(super) struct TerminalFilters {
     next_rule_id: u64,
     pub(super) visible: Vec<usize>,
     records: HashMap<RecordId, RecordMatches>,
+    regex_highlights: HashMap<(usize, usize), Vec<Range<usize>>>,
+    regex_view: Vec<(RecordId, usize, Range<usize>)>,
     hits: Vec<SearchHit>,
     selected: Option<usize>,
     jump_to: Option<SearchJump>,
@@ -239,6 +243,13 @@ pub(super) struct TerminalFilters {
 impl TerminalFilters {
     pub(super) fn invalidate(&mut self) {
         self.dirty = true;
+    }
+
+    fn invalidate_patterns(&mut self) {
+        self.records.clear();
+        self.regex_view.clear();
+        self.regex_highlights.clear();
+        self.invalidate();
     }
 
     pub(super) fn has_search(&self) -> bool {
@@ -270,7 +281,7 @@ impl TerminalFilters {
         };
         self.selected = None;
         self.first_hit_pending = true;
-        self.invalidate();
+        self.invalidate_patterns();
     }
 
     pub(super) fn focus_search(&mut self) {
@@ -299,7 +310,7 @@ impl TerminalFilters {
         let changed = edit.changed() || kind_changed;
         self.search.update(ui, t, changed);
         if changed {
-            self.dirty = true;
+            self.invalidate_patterns();
             self.first_hit_pending = true;
             self.selected = None;
             self.jump_to = None;
@@ -357,6 +368,7 @@ impl TerminalFilters {
             "包含规则满足一条即可，排除规则优先。",
         ));
         let mut remove = None;
+        let mut rules_changed = false;
         let rule_count = self.rules.len();
         for (index, rule) in self.rules.iter_mut().enumerate() {
             ui.add_space(3.);
@@ -416,13 +428,16 @@ impl TerminalFilters {
                         }
                         let changed = edit.changed() || kind_changed;
                         rule.pattern.update(ui, t, changed);
-                        self.dirty |= changed || before != rule.exclude;
+                        rules_changed |= changed || before != rule.exclude;
                     });
             });
         }
         if let Some(index) = remove {
             self.rules.remove(index);
-            self.dirty = true;
+            rules_changed = true;
+        }
+        if rules_changed {
+            self.invalidate_patterns();
         }
         if self.dirty {
             ui.ctx().request_repaint();
@@ -439,7 +454,7 @@ impl TerminalFilters {
             .cloned();
         let pending_jump = self.jump_to.take().is_some();
         self.visible.clear();
-        self.records.clear();
+        let mut previous_records = std::mem::take(&mut self.records);
         self.hits.clear();
         self.search_truncated = false;
         self.dirty = false;
@@ -458,6 +473,38 @@ impl TerminalFilters {
         for (index, line) in lines.iter().enumerate() {
             let record = line.record_id();
             let matches = self.records.entry(record).or_insert_with(|| {
+                let len = line.bytes().len();
+                let start = line.locate_bytes().start;
+                let limit = MAX_SEARCH_HITS + 1 - self.hits.len();
+                let searcher = self
+                    .search
+                    .matcher
+                    .as_ref()
+                    .filter(|_| !self.search_truncated);
+                if let Some(mut cached) = previous_records
+                    .remove(&record)
+                    .filter(|cached| cached.bytes == len)
+                {
+                    if let Some(matcher) = searcher.filter(|_| cached.visible) {
+                        let reusable =
+                            cached.search_window.is_some_and(|(old_start, old_limit)| {
+                                old_start == start
+                                    && (old_limit >= limit || cached.search.len() < old_limit)
+                            });
+                        if !reusable {
+                            cached.search = matcher.search_ranges(line.bytes(), start, limit);
+                            cached.search_window = Some((start, limit));
+                        } else if cached.search.len() > limit {
+                            cached.search.truncate(limit);
+                            cached.search.shrink_to_fit();
+                            cached.search_window = Some((start, limit));
+                        }
+                    } else {
+                        cached.search = Vec::new();
+                        cached.search_window = None;
+                    }
+                    return cached;
+                }
                 let mut included_by = 0;
                 let mut visible = true;
                 for (rule_index, rule) in self.rules.iter().enumerate() {
@@ -475,19 +522,14 @@ impl TerminalFilters {
                     }
                 }
                 visible &= !has_inclusions || included_by != 0;
-                let mut search = Vec::new();
-                if visible && !self.search_truncated {
-                    if let Some(matcher) = &self.search.matcher {
-                        search = matcher.search_ranges(
-                            line.bytes(),
-                            line.locate_bytes().start,
-                            MAX_SEARCH_HITS + 1 - self.hits.len(),
-                        );
-                    }
-                }
+                let searcher = searcher.filter(|_| visible);
                 RecordMatches {
                     visible,
-                    search,
+                    search: searcher.map_or_else(Vec::new, |matcher| {
+                        matcher.search_ranges(line.bytes(), start, limit)
+                    }),
+                    search_window: searcher.map(|_| (start, limit)),
+                    bytes: len,
                     included_by,
                 }
             });
@@ -583,7 +625,7 @@ impl TerminalFilters {
         let cursor = egui::text::CCursor::new(line.text[..offset].chars().count());
         let galley = ui.fonts_mut(|fonts| {
             fonts.layout_job(egui::text::LayoutJob::simple_singleline(
-                line.text.clone(),
+                line.text.as_ref().clone(),
                 egui::FontId::monospace(t.body_font_size as f32),
                 t.text_color,
             ))
@@ -591,7 +633,90 @@ impl TerminalFilters {
         galley.pos_from_cursor(cursor).min.x
     }
 
-    pub(super) fn label(&self, row: usize, line: &LogLine, t: &ThemeConfig) -> impl egui::Widget {
+    pub(super) fn prepare_regex_highlights(&mut self, lines: &[LogLine], rows: Range<usize>) {
+        if !self
+            .rules
+            .iter()
+            .any(|rule| !rule.exclude && matches!(rule.pattern.matcher, Some(Matcher::Regex(_))))
+        {
+            return;
+        }
+        let view: Vec<_> = rows
+            .clone()
+            .map(|row| {
+                let line = &lines[self.visible[row]];
+                (line.id, line.bytes().len(), line.display_bytes())
+            })
+            .collect();
+        if self.regex_view == view {
+            return;
+        }
+        self.regex_view = view;
+        self.regex_highlights.clear();
+        let mut by_record: HashMap<RecordId, Vec<usize>> = HashMap::new();
+        for row in rows.clone() {
+            let line = &lines[self.visible[row]];
+            by_record.entry(line.record_id()).or_default().push(row);
+        }
+        for (record, row_indices) in by_record {
+            let Some(matches) = self.records.get(&record) else {
+                continue;
+            };
+            let last = self.regex_view[row_indices[row_indices.len() - 1] - rows.start]
+                .2
+                .end;
+            let line = &lines[self.visible[row_indices[0]]];
+            for (rule_index, rule) in self.rules.iter().enumerate() {
+                if matches.included_by & (1 << rule_index) == 0 {
+                    continue;
+                }
+                let Some(Matcher::Regex(regex)) = &rule.pattern.matcher else {
+                    continue;
+                };
+                let mut first = 0;
+                for found in regex
+                    .find_iter(line_payload(line.bytes()))
+                    .take_while(|found| found.start() <= last)
+                {
+                    let range = found.start()..found.end();
+                    while let Some(&row) = row_indices.get(first) {
+                        if self.regex_view[row - rows.start].2.end >= range.start {
+                            break;
+                        }
+                        first += 1;
+                    }
+                    for &row in &row_indices[first..] {
+                        let bounds = &self.regex_view[row - rows.start].2;
+                        if bounds.start > range.end {
+                            break;
+                        }
+                        if (range.end > bounds.start
+                            || range.is_empty() && range.start >= bounds.start)
+                            && lines[self.visible[row]]
+                                .display_range(range.clone())
+                                .is_some()
+                        {
+                            let matches = self
+                                .regex_highlights
+                                .entry((row - rows.start, rule_index))
+                                .or_default();
+                            if matches.len() < MAX_ROW_HIGHLIGHTS {
+                                matches.push(range.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn label(
+        &self,
+        row: usize,
+        line: &LogLine,
+        t: &ThemeConfig,
+        viewport_start: usize,
+    ) -> impl egui::Widget {
         let foreground = if line.sent {
             t.logo_color
         } else {
@@ -604,14 +729,20 @@ impl TerminalFilters {
                     continue;
                 }
                 if let Some(matcher) = &rule.pattern.matcher {
+                    let raw = if matches!(matcher, Matcher::Regex(_)) {
+                        self.regex_highlights
+                            .get(&(row - viewport_start, index))
+                            .cloned()
+                            .unwrap_or_default()
+                    } else {
+                        matcher.ranges_overlapping(
+                            line.bytes(),
+                            line.display_bytes(),
+                            MAX_ROW_HIGHLIGHTS,
+                        )
+                    };
                     highlights.extend(
-                        matcher
-                            .ranges_overlapping(
-                                line.bytes(),
-                                line.display_bytes(),
-                                MAX_ROW_HIGHLIGHTS,
-                            )
-                            .into_iter()
+                        raw.into_iter()
                             .filter_map(|range| line.display_range(range))
                             .map(|range| (range, rule_color(index).gamma_multiply(0.46))),
                     );
@@ -884,15 +1015,24 @@ mod tests {
         let regex = MatchKind::Regex.compile("^OK$").unwrap().unwrap();
         let bytes = MatchKind::Hex.compile("0D 0A").unwrap().unwrap();
         assert!(regex.matches(line));
-        assert_eq!(regex.search_ranges(line, 0, 8), [0..2]);
-        assert_eq!(bytes.search_ranges(line, 0, 8), [2..4]);
+        assert_eq!(
+            regex.search_ranges(line, 0, 8).as_slice(),
+            std::slice::from_ref(&(0..2))
+        );
+        assert_eq!(
+            bytes.search_ranges(line, 0, 8).as_slice(),
+            std::slice::from_ref(&(2..4))
+        );
     }
 
     #[test]
     fn hex_is_byte_aligned_and_regex_errors_are_recoverable() {
         let bytes = MatchKind::Hex.compile("1A 0b").unwrap().unwrap();
         assert!(!bytes.matches(&[0x01, 0xa0, 0xb0]));
-        assert_eq!(bytes.search_ranges(&[0, 0x1a, 0x0b], 0, 8), [1..3]);
+        assert_eq!(
+            bytes.search_ranges(&[0, 0x1a, 0x0b], 0, 8).as_slice(),
+            std::slice::from_ref(&(1..3))
+        );
         assert!(MatchKind::Hex.compile("1").is_err());
         assert!(MatchKind::Regex.compile("[").is_err());
         let regex = MatchKind::Regex.compile("温度\\s*[0-9]+").unwrap().unwrap();
@@ -904,7 +1044,10 @@ mod tests {
         for (kind, pattern) in [(MatchKind::Text, "aa"), (MatchKind::Hex, "61 61")] {
             let matcher = kind.compile(pattern).unwrap().unwrap();
             assert_eq!(matcher.search_ranges(b"aaa\r\n", 0, 8), [0..2, 1..3]);
-            assert_eq!(matcher.search_ranges(b"aaa\r\n", 1, 8), [1..3]);
+            assert_eq!(
+                matcher.search_ranges(b"aaa\r\n", 1, 8).as_slice(),
+                std::slice::from_ref(&(1..3))
+            );
             assert_eq!(
                 matcher.ranges_overlapping(b"aaa\r\n", 1..2, 8),
                 [0..2, 1..3]
@@ -992,7 +1135,7 @@ mod tests {
                     .display_range(filters.hits[1].jump.bytes.clone())
                     .is_some());
                 filters.rules[0].exclude = true;
-                filters.invalidate();
+                filters.invalidate_patterns();
                 filters.refresh(&lines);
                 assert_eq!(filters.visible, [2]);
                 assert!(filters.hits.is_empty());
@@ -1026,7 +1169,7 @@ mod tests {
         filters.refresh(&lines);
         assert_eq!(filters.hits.len(), 1);
         assert_eq!(filters.hits[0].jump.row, 2);
-        assert_eq!(lines[2].text, "温度");
+        assert_eq!(lines[2].text.as_str(), "温度");
         let hex = log_lines(&packets, DisplayMode::Hex, false);
         filters.invalidate();
         filters.refresh(&hex);
@@ -1100,7 +1243,7 @@ mod tests {
         let theme = ThemeConfig::default();
         let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
             let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
-            let response = ui.add(filters.label(0, &lines[0], &theme));
+            let response = ui.add(filters.label(0, &lines[0], &theme, 0));
             assert!(response.rect.height() >= row_height);
         });
         frame.textures_delta.clear();
@@ -1192,12 +1335,12 @@ mod tests {
             exclude: true,
             pattern: pattern(MatchKind::Text, "one"),
         });
-        filters.invalidate();
+        filters.invalidate_patterns();
         filters.refresh(&lines);
         assert_eq!(filters.selected, Some(0));
         let jump = filters.take_jump(true).unwrap();
         assert_eq!(jump.row, 0);
-        assert_eq!(lines[filters.visible[jump.row]].text, "match two");
+        assert_eq!(lines[filters.visible[jump.row]].text.as_str(), "match two");
     }
 
     #[test]
@@ -1216,6 +1359,35 @@ mod tests {
         let jump = filters.take_jump(true).unwrap();
         assert_eq!(jump.row, 0);
         assert_eq!(jump.bytes, 7..13);
+    }
+
+    #[test]
+    fn regex_rule_highlights_a_long_record_near_the_end_of_the_viewport() {
+        let now = chrono::Local::now();
+        let packets = (0..512)
+            .map(|_| Packet::data(now, b"ax".repeat(512), false))
+            .collect::<Vec<_>>();
+        let lines = log_lines(&packets, DisplayMode::Ascii, false);
+        let mut filters = TerminalFilters {
+            rules: vec![Rule {
+                id: 1,
+                exclude: false,
+                pattern: pattern(MatchKind::Regex, "ax"),
+            }],
+            dirty: true,
+            ..Default::default()
+        };
+        filters.refresh(&lines);
+        let last = lines.len() - 2;
+        filters.prepare_regex_highlights(&lines, last..lines.len());
+        assert_eq!(filters.regex_highlights[&(0, 0)].len(), MAX_ROW_HIGHLIGHTS);
+        assert_eq!(filters.regex_highlights[&(0, 0)][0].start, last * 1024);
+        assert_eq!(
+            filters.regex_highlights[&(1, 0)][0].start,
+            (last + 1) * 1024
+        );
+        filters.prepare_regex_highlights(&lines, 0..1);
+        assert_eq!(filters.regex_highlights[&(0, 0)][0], 0..2);
     }
 
     #[test]

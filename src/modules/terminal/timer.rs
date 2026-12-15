@@ -143,7 +143,7 @@ impl TimerPanel {
         self.tasks.len() < MAX_TASKS
     }
 
-    pub(super) fn from_command(&mut self, command: StoredCommand, crlf: bool) {
+    pub(super) fn edit_new_from_command(&mut self, command: StoredCommand, crlf: bool) {
         if self.has_capacity() {
             self.editor = Some(Editor {
                 id: None,
@@ -660,9 +660,9 @@ mod tests {
             bg_tx: commands,
             ..Terminal::default()
         };
-        term.toggle_tool(Tool::Filter, &tx);
+        term.toggle_tool(Tool::Filter);
         term.filters.set_test_search("OK");
-        term.toggle_tool(Tool::Timer, &tx);
+        term.toggle_tool(Tool::Timer);
         let id = term
             .timer
             .add(TaskConfig {
@@ -678,10 +678,10 @@ mod tests {
             queued.try_recv(),
             Ok(BackgroundCommand::StartTimed(_))
         ));
-        term.toggle_tool(Tool::Filter, &tx);
+        term.toggle_tool(Tool::Filter);
         assert_eq!(term.sidebar, Some(Tool::Filter));
         assert!(term.filters.has_search());
-        term.toggle_tool(Tool::Filter, &tx);
+        term.toggle_tool(Tool::Filter);
         assert_eq!(term.sidebar, None);
         assert_eq!(term.timer.active_count(), 1);
         assert!(term.timer.can_stop());

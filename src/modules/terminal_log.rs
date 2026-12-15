@@ -1,8 +1,8 @@
 use crate::core::config::DisplayMode;
 use chrono::{DateTime, Local};
-use memchr::{memchr2, memchr_iter};
+use memchr::memchr2;
 use std::cell::OnceCell;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::ops::Range;
 use std::rc::Rc;
@@ -22,28 +22,35 @@ pub(super) struct PacketData {
     time: DateTime<Local>,
     bytes: Vec<u8>,
     sent: bool,
-    rx_line_feeds: usize,
+    transfer: Option<(u64, bool)>,
 }
 
 pub(super) enum Packet {
     Data(PacketData),
     SessionBoundary,
+    RxGap,
+    TxGap,
 }
 
 impl Packet {
+    #[cfg(test)]
     pub(super) fn data(time: DateTime<Local>, bytes: Vec<u8>, sent: bool) -> Self {
+        Self::fragment(time, bytes, sent, None)
+    }
+
+    pub(super) fn fragment(
+        time: DateTime<Local>,
+        bytes: Vec<u8>,
+        sent: bool,
+        transfer: Option<(u64, bool)>,
+    ) -> Self {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-        let rx_line_feeds = if sent {
-            0
-        } else {
-            memchr_iter(b'\n', &bytes).count()
-        };
         Self::Data(PacketData {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             time,
             bytes,
             sent,
-            rx_line_feeds,
+            transfer,
         })
     }
 }
@@ -53,10 +60,11 @@ struct LogRecord {
     bytes: Vec<u8>,
 }
 
+#[derive(Clone)]
 pub(super) struct LogLine {
     pub(super) id: RecordId,
     pub(super) sent: bool,
-    pub(super) text: String,
+    pub(super) text: Rc<String>,
     prefix_len: usize,
     record: Rc<OnceCell<LogRecord>>,
     display_bytes: Range<usize>,
@@ -111,7 +119,7 @@ impl LogLine {
         Self {
             id: row.id,
             sent: row.sent,
-            text,
+            text: Rc::new(text),
             prefix_len,
             record: row.record,
             display_bytes,
@@ -358,45 +366,128 @@ impl RecordBuilder {
     }
 }
 
+#[cfg(test)]
 pub(super) fn log_lines<'a>(
     packets: impl IntoIterator<Item = &'a Packet>,
     mode: DisplayMode,
     timestamp: bool,
 ) -> Vec<LogLine> {
-    let packets: Vec<_> = packets.into_iter().collect();
-    // Every RX LF completes a logical record, even when its CR arrived in a
-    // different read or TX interrupted it. Once the suffix contains more than
-    // the retained row count, even the first possibly partial record is hidden.
-    let mut remaining = MAX_DISPLAY_ROWS + 1;
-    let start = packets
-        .iter()
-        .rposition(|packet| {
-            if let Packet::Data(packet) = packet {
-                remaining = remaining.saturating_sub(packet.rx_line_feeds);
+    LogCache::default().render(packets, mode, timestamp)
+}
+
+#[derive(Default)]
+pub(super) struct LogCache {
+    format: Option<(DisplayMode, bool)>,
+    chunks: HashMap<(u64, u64, usize), Vec<LogLine>>,
+}
+
+impl LogCache {
+    pub(super) fn render<'a>(
+        &mut self,
+        packets: impl IntoIterator<Item = &'a Packet>,
+        mode: DisplayMode,
+        timestamp: bool,
+    ) -> Vec<LogLine> {
+        let packets: Vec<_> = packets.into_iter().collect();
+        if self.format != Some((mode, timestamp)) {
+            self.chunks.clear();
+            self.format = Some((mode, timestamp));
+        }
+        let mut split = vec![0];
+        let mut rx_closed = true;
+        let mut tx_closed = true;
+        let mut bucket = None;
+        for (index, packet) in packets.iter().enumerate() {
+            match packet {
+                Packet::SessionBoundary => (rx_closed, tx_closed) = (true, true),
+                Packet::RxGap => rx_closed = true,
+                Packet::TxGap => tx_closed = true,
+                Packet::Data(packet) if !packet.bytes.is_empty() => {
+                    if packet.sent {
+                        tx_closed = packet.transfer.is_none_or(|(_, finished)| finished);
+                    } else {
+                        rx_closed = packet.bytes.last() == Some(&b'\n');
+                    }
+                    // Cut only between records in both directions. Packet IDs keep
+                    // earlier cuts stable as data is appended or evicted.
+                    let current = packet.id / 64;
+                    if *bucket.get_or_insert(current) != current && rx_closed && tx_closed {
+                        split.push(index + 1);
+                        bucket = Some(current);
+                    }
+                }
+                Packet::Data(_) => {}
             }
-            remaining == 0
-        })
-        .unwrap_or(0);
-    build_log_lines(&packets[start..], mode, timestamp)
+        }
+        if split.last() != Some(&packets.len()) {
+            split.push(packets.len());
+        }
+        let mut next = HashMap::new();
+        let mut groups = Vec::new();
+        let mut remaining = MAX_DISPLAY_ROWS;
+        for bounds in split.windows(2).rev() {
+            let range = &packets[bounds[0]..bounds[1]];
+            let id = |p: &&Packet| match p {
+                Packet::Data(data) => Some(data.id),
+                _ => None,
+            };
+            let key = range
+                .iter()
+                .find_map(id)
+                .zip(range.iter().rev().find_map(id))
+                .map(|(first, last)| (first, last, range.len()));
+            let lines = key
+                .and_then(|key| self.chunks.remove(&key))
+                .unwrap_or_else(|| build_log_lines(range, mode, timestamp));
+            let count = remaining.min(lines.len());
+            groups.push(lines[lines.len() - count..].to_vec());
+            remaining -= count;
+            if let Some(key) = key.filter(|_| count == lines.len()) {
+                next.insert(key, lines);
+            }
+            if remaining == 0 {
+                break;
+            }
+        }
+        self.chunks = next;
+        groups.into_iter().rev().flatten().collect()
+    }
 }
 
 fn build_log_lines(packets: &[&Packet], mode: DisplayMode, timestamp: bool) -> Vec<LogLine> {
     let mut rows = VecDeque::new();
     let mut received = RecordBuilder::default();
+    let mut sent = RecordBuilder::default();
+    let mut transfer = None;
     for packet in packets {
         match packet {
             Packet::Data(packet) if packet.sent && !packet.bytes.is_empty() => {
                 received.flush_fragment(&mut rows);
-                let mut sent = RecordBuilder::default();
+                let id = packet.transfer.map(|(id, _)| id);
+                if transfer != id {
+                    sent.finish(&mut rows);
+                }
+                transfer = id;
                 sent.push(packet, &mut rows);
+                if packet.transfer.is_none_or(|(_, finished)| finished) {
+                    sent.finish(&mut rows);
+                }
+            }
+            Packet::Data(packet) if !packet.sent => {
+                sent.flush_fragment(&mut rows);
+                received.push(packet, &mut rows);
+            }
+            Packet::SessionBoundary => {
+                received.finish(&mut rows);
                 sent.finish(&mut rows);
             }
-            Packet::Data(packet) if !packet.sent => received.push(packet, &mut rows),
-            Packet::SessionBoundary => received.finish(&mut rows),
+            Packet::RxGap => received.finish(&mut rows),
+            Packet::TxGap => sent.finish(&mut rows),
             Packet::Data(_) => {}
         }
     }
     received.finish(&mut rows);
+    sent.finish(&mut rows);
     rows.into_iter()
         .map(|row| LogLine::new(row, mode, timestamp))
         .collect()
@@ -405,6 +496,66 @@ fn build_log_lines(packets: &[&Packet], mode: DisplayMode, timestamp: bool) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_cache_reuses_closed_records_and_matches_full_build_after_eviction() {
+        let now = Local::now();
+        let mut packets = (0..180)
+            .map(|index| Packet::data(now, format!("line {index}\n").into_bytes(), false))
+            .collect::<Vec<_>>();
+        let mut cache = LogCache::default();
+        let first = cache.render(&packets, DisplayMode::Ascii, true);
+        packets.push(Packet::fragment(
+            now,
+            vec![0xe4, 0xb8],
+            true,
+            Some((400, false)),
+        ));
+        packets.push(Packet::data(now, b"rx\n".to_vec(), false));
+        packets.push(Packet::fragment(now, vec![0xad], true, Some((400, true))));
+        let after = cache.render(&packets[2..], DisplayMode::Ascii, true);
+        let full = build_log_lines(
+            &packets[2..].iter().collect::<Vec<_>>(),
+            DisplayMode::Ascii,
+            true,
+        );
+        assert!(Rc::ptr_eq(&first[100].text, &after[98].text));
+        assert_eq!(after.len(), full.len());
+        for (cached, expected) in after.iter().zip(&full) {
+            assert_eq!(
+                (cached.id, cached.record_id(), cached.bytes(), &cached.text),
+                (
+                    expected.id,
+                    expected.record_id(),
+                    expected.bytes(),
+                    &expected.text
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn tx_fragments_share_a_record_but_not_across_gaps_or_sends() {
+        let now = Local::now();
+        let packets = [
+            Packet::fragment(now, vec![0xe4, 0xb8], true, Some((1, false))),
+            Packet::fragment(now, vec![0xad], true, Some((1, false))),
+            Packet::TxGap,
+            Packet::fragment(now, b"tail".to_vec(), true, Some((1, true))),
+            Packet::fragment(now, b"next".to_vec(), true, Some((2, true))),
+        ];
+        let lines = log_lines(&packets, DisplayMode::Ascii, false);
+        assert_eq!(
+            lines
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>(),
+            [">>> 中", ">>> tail", ">>> next"]
+        );
+        assert_eq!(lines[0].bytes(), "中".as_bytes());
+        assert_ne!(lines[0].record_id(), lines[1].record_id());
+        assert_ne!(lines[1].record_id(), lines[2].record_id());
+    }
 
     #[test]
     fn ascii_line_reassembles_unicode_and_crlf_across_reads() {
@@ -442,8 +593,8 @@ mod tests {
         assert_eq!(ascii[0].bytes(), "A温度\r\n".as_bytes());
         assert_eq!(ascii[1].bytes(), b"first\n");
         let hex = log_lines(&packets, DisplayMode::Hex, false);
-        assert_eq!(hex[0].text, "41 E6 B8");
-        assert_eq!(hex[3].text, "A9 E5 BA A6 0D 0A");
+        assert_eq!(hex[0].text.as_str(), "41 E6 B8");
+        assert_eq!(hex[3].text.as_str(), "A9 E5 BA A6 0D 0A");
     }
 
     #[test]
@@ -492,7 +643,7 @@ mod tests {
         let lines = log_lines(&packets, DisplayMode::Ascii, false);
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].text.len(), MAX_FRAGMENT_BYTES - 1);
-        assert_eq!(lines[1].text, "温度");
+        assert_eq!(lines[1].text.as_str(), "温度");
         assert_eq!(lines[0].bytes(), text.as_bytes());
         assert_eq!(lines[0].record_id(), lines[1].record_id());
         assert_ne!(lines[0].id, lines[1].id);
@@ -506,11 +657,11 @@ mod tests {
         let lines = log_lines(&packets, DisplayMode::Ascii, false);
         assert_eq!(lines.len(), MAX_DISPLAY_ROWS);
         assert_eq!(lines[0].id.offset, 2);
-        assert_eq!(lines.last().unwrap().text, "latest");
+        assert_eq!(lines.last().unwrap().text.as_str(), "latest");
     }
 
     #[test]
-    fn skipping_old_reads_keeps_the_same_records_after_the_display_limit() {
+    fn cached_chunks_keep_the_same_records_after_the_display_limit() {
         let time = Local::now();
         let mut packets = vec![
             Packet::data(time, b"old start".to_vec(), false),
@@ -532,6 +683,30 @@ mod tests {
                     && a.bytes() == b.bytes()
             }));
         }
+    }
+
+    #[test]
+    fn visible_tx_tail_can_still_match_bytes_from_before_the_display_limit() {
+        let now = Local::now();
+        let mut packets = vec![Packet::fragment(
+            now,
+            b"start".to_vec(),
+            true,
+            Some((1, false)),
+        )];
+        packets.extend((0..32).map(|_| Packet::data(now, vec![b'\n'; 1024], false)));
+        packets.push(Packet::fragment(
+            now,
+            b"end".to_vec(),
+            true,
+            Some((1, true)),
+        ));
+        let lines = log_lines(&packets, DisplayMode::Ascii, false);
+        assert_eq!(lines.len(), MAX_DISPLAY_ROWS);
+        let last = lines.last().unwrap();
+        assert!(last.sent);
+        assert_eq!(last.text.as_str(), ">>> end");
+        assert_eq!(last.bytes(), b"startend");
     }
 
     #[test]

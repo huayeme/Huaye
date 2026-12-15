@@ -1,12 +1,14 @@
 use super::{explicit_path, portable_subdirectory, program_directory, read_portable_file};
 use super::{resolve_portable_path, theme::ThemeConfig, write_atomic};
 use serde::{Deserialize, Serialize};
-use std::fs::{self, OpenOptions};
-use std::io;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 const CONFIG_FILE: &str = "comet_config.json";
 const LEGACY_CONFIG_FILE: &str = "huaye_config.json";
+const MAX_CONFIG_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DisplayMode {
@@ -103,42 +105,123 @@ impl Default for AppConfig {
     }
 }
 
+pub struct ConfigFile {
+    path: PathBuf,
+    snapshots: Mutex<ConfigSnapshots>,
+}
+
+struct ConfigSnapshots {
+    current: Option<Vec<u8>>,
+    legacy: Option<Vec<u8>>,
+}
+
+fn read_config(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    read_portable_file(path, |path| {
+        let mut bytes = Vec::new();
+        File::open(path)?
+            .take(MAX_CONFIG_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_CONFIG_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "配置文件超过 2 MiB",
+            ));
+        }
+        Ok(bytes)
+    })
+    .map_err(|error| format!("配置读取失败（{}）: {error}", path.display()))
+}
+
+impl ConfigFile {
+    pub fn open() -> Result<(AppConfig, Self), String> {
+        Self::open_at(AppConfig::get_config_path().map_err(|error| error.to_string())?)
+    }
+
+    fn open_at(path: PathBuf) -> Result<(AppConfig, Self), String> {
+        let current = read_config(&path)?;
+        let legacy_path = path.with_file_name(LEGACY_CONFIG_FILE);
+        let legacy = if current.is_none() {
+            read_config(&legacy_path)?
+        } else {
+            None
+        };
+        let config = match current.as_deref().or(legacy.as_deref()) {
+            Some(bytes) => {
+                let source = if current.is_some() {
+                    &path
+                } else {
+                    &legacy_path
+                };
+                let invalid = |err: &dyn std::fmt::Display| {
+                    format!("配置格式无效（{}）: {err}", source.display())
+                };
+                let text = std::str::from_utf8(bytes).map_err(|err| invalid(&err))?;
+                AppConfig::from_saved_json(text).map_err(|err| invalid(&err))?
+            }
+            None => AppConfig::default(),
+        };
+        Ok((
+            config,
+            Self {
+                path,
+                snapshots: Mutex::new(ConfigSnapshots { current, legacy }),
+            },
+        ))
+    }
+
+    pub fn save(&self, config: &AppConfig) -> Result<(), String> {
+        let bytes =
+            serde_json::to_vec_pretty(config).map_err(|err| format!("配置序列化失败: {err}"))?;
+        if bytes.len() as u64 > MAX_CONFIG_BYTES {
+            return Err("配置文件超过 2 MiB，未保存".to_owned());
+        }
+        let mut snapshots = self.snapshots.lock().map_err(|err| err.to_string())?;
+        let lock_path = self.path.with_extension("json.lock");
+        let lock_path = resolve_portable_path(&lock_path)
+            .map_err(|err| err.to_string())?
+            .unwrap_or(lock_path);
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(lock_path)
+            .map_err(|err| format!("无法打开配置锁: {err}"))?;
+        lock.try_lock()
+            .map_err(|err| format!("其他窗口正在保存配置: {err}"))?;
+        if read_config(&self.path)? != snapshots.current
+            || (snapshots.current.is_none()
+                && read_config(&self.path.with_file_name(LEGACY_CONFIG_FILE))? != snapshots.legacy)
+        {
+            return Err(
+                "配置已被其他窗口或程序修改。本窗口没有覆盖该文件，重新启动后可继续保存。"
+                    .to_owned(),
+            );
+        }
+        if snapshots.current.as_deref() != Some(&bytes) {
+            replace_config(&self.path, &bytes).map_err(|err| format!("配置写入失败: {err}"))?;
+            snapshots.current = Some(bytes);
+            snapshots.legacy = None;
+        }
+        Ok(())
+    }
+}
+
 impl AppConfig {
-    /// 获取绿色配置文件的路径 (存放在当前 exe 目录下)
     fn get_config_path() -> io::Result<PathBuf> {
         Ok(program_directory()?.join(CONFIG_FILE))
     }
 
-    /// 启动时加载配置
-    pub fn load() -> Self {
-        Self::get_config_path()
-            .map_err(|error| error.to_string())
-            .and_then(|path| Self::load_from(&path))
-            .unwrap_or_else(|error| {
-                tracing::warn!("{error}");
-                Self::default()
-            })
-    }
-
+    #[cfg(test)]
     fn load_from(path: &Path) -> Result<Self, String> {
-        let read = |path: &Path| {
-            let content = read_portable_file(path, |path| fs::read_to_string(path))
-                .map_err(|error| format!("配置读取失败（{}）: {error}", path.display()))?;
-            content
-                .map(|content| {
-                    Self::from_saved_json(&content)
-                        .map_err(|error| format!("配置格式无效（{}）: {error}", path.display()))
-                })
-                .transpose()
-        };
-        if let Some(config) = read(path)? {
-            return Ok(config);
-        }
-        Ok(read(&path.with_file_name(LEGACY_CONFIG_FILE))?.unwrap_or_default())
+        ConfigFile::open_at(path.to_path_buf()).map(|(config, _)| config)
     }
 
     fn from_saved_json(content: &str) -> serde_json::Result<Self> {
         let mut config: Self = serde_json::from_str(content)?;
+        config.theme.validate().map_err(|message| {
+            serde_json::Error::io(io::Error::new(io::ErrorKind::InvalidData, message))
+        })?;
         let defaults = CapturePreferences::default();
         if config.capture_preferences.segment_size_mib == 0 {
             config.capture_preferences.segment_size_mib = defaults.segment_size_mib;
@@ -164,12 +247,7 @@ impl AppConfig {
         Ok(config)
     }
 
-    /// 保存配置到本地，返回错误信息（如有）
-    pub fn save(&self) -> Result<(), String> {
-        let path = Self::get_config_path().map_err(|error| error.to_string())?;
-        self.save_to(&path)
-    }
-
+    #[cfg(test)]
     fn save_to(&self, path: &Path) -> Result<(), String> {
         let json =
             serde_json::to_string_pretty(self).map_err(|e| format!("配置序列化失败: {}", e))?;
@@ -206,6 +284,29 @@ fn replace_config(path: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_store_rejects_a_stale_snapshot_and_keeps_invalid_files() {
+        let path = config_test_path("conflict");
+        let (mut config, first) = ConfigFile::open_at(path.clone()).unwrap();
+        let (_, stale) = ConfigFile::open_at(path.clone()).unwrap();
+        config.drag_transparent_enabled = false;
+        first.save(&config).unwrap();
+        assert!(stale.save(&AppConfig::default()).is_err());
+        assert!(
+            !AppConfig::load_from(&path)
+                .unwrap()
+                .drag_transparent_enabled
+        );
+
+        let invalid = br#"{"theme":{"ui_spacing":9999}}"#;
+        fs::write(&path, invalid).unwrap();
+        assert!(ConfigFile::open_at(path.clone()).is_err());
+        assert!(first.save(&config).is_err());
+        assert_eq!(fs::read(&path).unwrap(), invalid);
+        fs::remove_file(path.with_extension("json.lock")).unwrap();
+        remove_config_test_path(&path);
+    }
     use std::fs;
 
     #[test]
@@ -277,8 +378,10 @@ mod tests {
 
     #[test]
     fn capture_directory_accepts_pasted_absolute_and_portable_relative_paths() {
-        let mut preferences = CapturePreferences::default();
-        preferences.directory = "保存记录".into();
+        let mut preferences = CapturePreferences {
+            directory: "保存记录".into(),
+            ..CapturePreferences::default()
+        };
         assert_eq!(
             preferences.prepare_directory().unwrap(),
             program_directory().unwrap().join("保存记录")

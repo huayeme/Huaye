@@ -4,7 +4,7 @@ use crate::components::{
     icons::Icon,
     three_panel::ThreePanelLayout,
 };
-use crate::core::config::AppConfig;
+use crate::core::config::{AppConfig, ConfigFile};
 use crate::core::events::AppEvent;
 use crate::core::state::GlobalState;
 use crate::core::theme::*;
@@ -45,8 +45,12 @@ pub struct MyApp {
     last_theme: ThemeConfig,
     is_dragging_window: bool,
     config_saver: ConfigSaver,
+    config_file: Option<Arc<ConfigFile>>,
+    config_load_error: Option<String>,
     sysinfo_handle: Option<std::thread::JoinHandle<()>>,
+    sysinfo_attempted: bool,
     toasts: Vec<ToastMessage>,
+    window_min_size: Option<egui::Vec2>,
     window_min_x_toast_shown: bool,
     window_min_y_toast_shown: bool,
     ignore_min_size_toast_frames: u8,
@@ -55,7 +59,10 @@ pub struct MyApp {
 
 impl MyApp {
     pub fn new(event_rx: flume::Receiver<AppEvent>) -> Self {
-        let config = AppConfig::load();
+        let (config, config_file, config_error) = match ConfigFile::open() {
+            Ok((config, file)) => (config, Some(Arc::new(file)), None),
+            Err(error) => (AppConfig::default(), None, Some(error)),
+        };
 
         let state = GlobalState {
             theme: config.theme.clone(),
@@ -71,6 +78,13 @@ impl MyApp {
             .expect("GLOBAL_EVENT_TX not initialized")
             .clone();
 
+        if let Some(error) = &config_error {
+            tracing::warn!("{error}");
+            let _ = event_tx.try_send(AppEvent::ToastRequest {
+                text: format!("{error}。本次运行不会覆盖原配置。"),
+                is_error: true,
+            });
+        }
         let sysinfo_stop = Arc::new(AtomicBool::new(false));
         let mut terminal = Terminal::new(state.serial_preferences);
         terminal.set_capture_preferences(state.capture_preferences.clone());
@@ -97,8 +111,12 @@ impl MyApp {
             startup_frame_count: 0,
             is_dragging_window: false,
             config_saver: ConfigSaver::default(),
-            sysinfo_handle: None, // 延迟到首次 update() 启动，需要 egui::Context 触发 repaint
+            config_file,
+            config_load_error: config_error,
+            sysinfo_handle: None,
+            sysinfo_attempted: false,
             toasts: Vec::new(),
+            window_min_size: None,
             window_min_x_toast_shown: false,
             window_min_y_toast_shown: false,
             ignore_min_size_toast_frames: 10,
@@ -191,7 +209,9 @@ impl MyApp {
     }
 
     fn mark_config_dirty(&mut self) {
-        self.config_saver.mark_dirty(Instant::now());
+        if self.config_file.is_some() {
+            self.config_saver.mark_dirty(Instant::now());
+        }
     }
 }
 
@@ -208,14 +228,57 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
-fn startup_window_size(monitor: egui::Vec2) -> egui::Vec2 {
+fn minimum_window_size(work_area: egui::Vec2) -> egui::Vec2 {
+    (egui::vec2(MIN_VISUAL_WIDTH, MIN_VISUAL_HEIGHT) + egui::Vec2::splat(2. * SHADOW_MARGIN))
+        .min(work_area)
+}
+
+fn startup_window_size(work_area: egui::Vec2) -> egui::Vec2 {
     let shadow = egui::Vec2::splat(SHADOW_MARGIN * 2.);
     let preferred = egui::vec2(DEFAULT_VISUAL_WIDTH, DEFAULT_VISUAL_HEIGHT) + shadow;
-    let minimum = egui::vec2(MIN_VISUAL_WIDTH, MIN_VISUAL_HEIGHT) + shadow;
-    (monitor * 0.5 + shadow)
+    (work_area * 0.5 + shadow)
         .max(preferred)
-        .min(monitor)
-        .max(minimum)
+        .min(work_area)
+        .max(minimum_window_size(work_area))
+}
+
+fn window_work_area(frame: &eframe::Frame, ctx: &egui::Context) -> Option<egui::Rect> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+        };
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        if let Ok(handle) = frame.window_handle() {
+            if let RawWindowHandle::Win32(handle) = handle.as_raw() {
+                let mut info = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                // The HWND belongs to the live eframe window and info is a writable MONITORINFO.
+                let ok = unsafe {
+                    let monitor = MonitorFromWindow(
+                        HWND(handle.hwnd.get() as *mut _),
+                        MONITOR_DEFAULTTONEAREST,
+                    );
+                    GetMonitorInfoW(monitor, &mut info).as_bool()
+                };
+                if ok {
+                    let r = info.rcWork;
+                    let scale = ctx.pixels_per_point();
+                    return Some(egui::Rect::from_min_max(
+                        egui::pos2(r.left as f32 / scale, r.top as f32 / scale),
+                        egui::pos2(r.right as f32 / scale, r.bottom as f32 / scale),
+                    ));
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = frame;
+    ctx.input(|i| i.viewport().monitor_size)
+        .map(|size| egui::Rect::from_min_size(egui::Pos2::ZERO, size))
 }
 
 impl eframe::App for MyApp {
@@ -223,51 +286,58 @@ impl eframe::App for MyApp {
         egui::Rgba::TRANSPARENT.to_array()
     }
 
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         // 延迟启动 sysinfo 后台线程（首次 logic 时拿到 ctx 用于触发 repaint）
-        if self.sysinfo_handle.is_none() {
+        if !self.sysinfo_attempted {
+            self.sysinfo_attempted = true;
             let stop_flag = self.sysinfo_stop.clone();
             let tx_clone = self.event_tx.clone();
             let ctx_clone = ctx.clone();
-            self.sysinfo_handle = Some(std::thread::spawn(move || {
-                let pid = Pid::from_u32(std::process::id());
-                let mut sys = match System::new() {
-                    Ok(sys) => sys,
-                    Err(err) => {
-                        tracing::warn!("无法初始化进程监控: {err}");
-                        return;
+            match std::thread::Builder::new()
+                .name("comet-system-monitor".to_owned())
+                .spawn(move || {
+                    let pid = Pid::from_u32(std::process::id());
+                    let mut sys = match System::new() {
+                        Ok(sys) => sys,
+                        Err(err) => {
+                            tracing::warn!("无法初始化进程监控: {err}");
+                            return;
+                        }
+                    };
+                    sys.refresh_cpu_all();
+                    let num_cpus = sys.cpus().len().max(1) as f32;
+                    loop {
+                        std::thread::park_timeout(std::time::Duration::from_secs(1));
+                        if stop_flag.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
+                        let (cpu_usage, mem_usage) = sys
+                            .process(pid)
+                            .map(|p| (p.cpu_usage() / num_cpus, p.memory()))
+                            .unwrap_or((0.0, 0));
+                        // try_send: 通道满时丢弃本次数据而非阻塞，系统监控数据丢一帧无害
+                        if tx_clone
+                            .try_send(AppEvent::SysInfoUpdate {
+                                cpu_usage,
+                                mem_usage,
+                            })
+                            .is_err()
+                            && tx_clone.is_disconnected()
+                        {
+                            break;
+                        }
+                        ctx_clone.request_repaint();
                     }
-                };
-                sys.refresh_cpu_all();
-                let num_cpus = sys.cpus().len().max(1) as f32;
-                loop {
-                    std::thread::sleep(std::time::Duration::from_secs(1));
-                    if stop_flag.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
-                    let (cpu_usage, mem_usage) = sys
-                        .process(pid)
-                        .map(|p| (p.cpu_usage() / num_cpus, p.memory()))
-                        .unwrap_or((0.0, 0));
-                    // try_send: 通道满时丢弃本次数据而非阻塞，系统监控数据丢一帧无害
-                    if tx_clone
-                        .try_send(AppEvent::SysInfoUpdate {
-                            cpu_usage,
-                            mem_usage,
-                        })
-                        .is_err()
-                        && tx_clone.is_disconnected()
-                    {
-                        break;
-                    }
-                    ctx_clone.request_repaint();
-                }
-            }));
+                }) {
+                Ok(handle) => self.sysinfo_handle = Some(handle),
+                Err(error) => tracing::warn!("无法启动进程监控线程：{error}"),
+            }
         }
 
         let current_time = ctx.input(|i| i.time);
 
+        self.terminal.poll_ports(ctx, &self.event_tx);
         self.terminal.handle_background_events(&self.event_tx);
         if self.settings_open {
             self.settings.poll_selection(&self.state, &self.event_tx);
@@ -300,29 +370,34 @@ impl eframe::App for MyApp {
         // 如果消费完毕且由于没有时间耗尽被打断，不需要强制 request_repaint。
         // 因为 eframe 会自动等待新的事件或输入，避免 CPU 满载。
 
-        if let Some(message) = self
-            .config_saver
-            .update(ctx, || config_snapshot(&self.state))
-        {
+        if let Some(message) = self.config_file.as_ref().and_then(|file| {
+            self.config_saver
+                .update(ctx, Arc::clone(file), || config_snapshot(&self.state))
+        }) {
             tracing::warn!(action = "config_save_failed", message = %message);
             self.show_toast(message, true, current_time);
+        }
+
+        let work_area = window_work_area(frame, ctx).filter(egui::Rect::is_positive);
+        if let Some(area) = work_area {
+            let minimum = minimum_window_size(area.size());
+            if self.window_min_size != Some(minimum) {
+                self.window_min_size = Some(minimum);
+                ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(minimum));
+            }
         }
 
         // 隐藏窗口时 eframe 只调用 logic，启动时在这里完成定位和显示。
         if self.init_frames < 2 {
             self.startup_frame_count = self.startup_frame_count.saturating_add(1);
             // 获取显示器尺寸，若 5 帧后仍无法获取（例如某些 Linux 桌面环境异常），则降级使用默认大小强制显示
-            let monitor_size = ctx.input(|i| i.viewport().monitor_size);
-
-            if let Some(size) = monitor_size {
+            if let Some(area) = work_area {
                 if self.init_frames == 0 {
-                    let os_target = startup_window_size(size);
-                    let center_pos = ((size - os_target) / 2.0).max(egui::Vec2::ZERO);
+                    let os_target = startup_window_size(area.size());
+                    let center_pos = area.center() - os_target / 2.;
 
                     ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(os_target));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(
-                        center_pos.to_pos2(),
-                    ));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(center_pos));
 
                     self.init_frames = 1;
                     ctx.request_repaint();
@@ -442,8 +517,13 @@ impl eframe::App for MyApp {
         if self.ignore_min_size_toast_frames > 0 {
             self.ignore_min_size_toast_frames -= 1;
         } else {
-            let hit_x = visual_size.x <= MIN_VISUAL_WIDTH + 1.0;
-            let hit_y = visual_size.y <= MIN_VISUAL_HEIGHT + 1.0;
+            let minimum = self
+                .window_min_size
+                .map_or(egui::vec2(MIN_VISUAL_WIDTH, MIN_VISUAL_HEIGHT), |size| {
+                    size - egui::Vec2::splat(2. * SHADOW_MARGIN)
+                });
+            let hit_x = visual_size.x <= minimum.x + 1.0;
+            let hit_y = visual_size.y <= minimum.y + 1.0;
 
             let mut just_hit_x = false;
             let mut just_hit_y = false;
@@ -451,14 +531,14 @@ impl eframe::App for MyApp {
             if hit_x && !self.window_min_x_toast_shown {
                 self.window_min_x_toast_shown = true;
                 just_hit_x = true;
-            } else if visual_size.x > MIN_VISUAL_WIDTH + 5.0 {
+            } else if visual_size.x > minimum.x + 5.0 {
                 self.window_min_x_toast_shown = false;
             }
 
             if hit_y && !self.window_min_y_toast_shown {
                 self.window_min_y_toast_shown = true;
                 just_hit_y = true;
-            } else if visual_size.y > MIN_VISUAL_HEIGHT + 5.0 {
+            } else if visual_size.y > minimum.y + 5.0 {
                 self.window_min_y_toast_shown = false;
             }
 
@@ -628,7 +708,7 @@ impl eframe::App for MyApp {
                             egui::pos2(tools_right, title_bar_rect.bottom()),
                         );
                         is_hovering_buttons |= self.terminal.show_tools(
-                            ui, theme, tools, ui_alpha_factor, &self.event_tx, &mut self.settings_open,
+                            ui, theme, tools, ui_alpha_factor, &mut self.settings_open,
                         );
                         painter.vline(divider_x, center_y-9.0..=center_y+9.,egui::Stroke::new(1.,text_color.gamma_multiply(0.14)));
                         let buttons = [
@@ -954,6 +1034,7 @@ impl eframe::App for MyApp {
                             crate::components::controls::status(
                                 status_ui, theme, status_bar_rect, self.terminal.status_bar_hint(),
                                 self.cpu_usage, self.mem_usage,
+                                self.config_load_error.as_deref().or_else(|| self.config_saver.failure()),
                             );
                         },
                     );
@@ -1095,6 +1176,9 @@ impl eframe::App for MyApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.sysinfo_stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = &self.sysinfo_handle {
+            handle.thread().unpark();
+        }
 
         // 最后一帧的设置消息可能还未由 logic 消费。
         while let Ok(event) = self.event_rx.try_recv() {
@@ -1104,7 +1188,11 @@ impl eframe::App for MyApp {
         self.terminal.on_exit();
         let saver = std::mem::take(&mut self.config_saver);
         let config = config_snapshot(&self.state);
-        match saver.finish(move || config.save()) {
+        let file = self.config_file.take();
+        match saver.finish(move || {
+            file.ok_or_else(|| "本次运行未启用配置保存".to_owned())?
+                .save(&config)
+        }) {
             Ok(()) => {}
             Err(ExitSaveError::TimedOut) => tracing::warn!(
                 action = "config_save_on_exit_timed_out",
@@ -1128,7 +1216,8 @@ mod tests {
     #[test]
     fn startup_window_uses_the_workbench_minimum_and_scales_on_larger_monitors() {
         for (monitor, window) in [
-            (egui::vec2(800., 560.), egui::vec2(832., 592.)),
+            (egui::vec2(800., 560.), egui::vec2(800., 560.)),
+            (egui::vec2(911., 485.), egui::vec2(911., 485.)),
             (egui::vec2(1024., 600.), egui::vec2(1024., 600.)),
             (egui::vec2(1920., 1080.), egui::vec2(1032., 652.)),
             (egui::vec2(2560., 1600.), egui::vec2(1312., 832.)),

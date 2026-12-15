@@ -97,8 +97,8 @@ mod tests {
     #[test]
     fn test_window_button_clone() {
         let btn = WindowButton::Close;
-        let cloned = btn.clone();
-        assert!(btn == cloned);
+        let copied = btn;
+        assert!(btn == copied);
     }
 
     #[test]

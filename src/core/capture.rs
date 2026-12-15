@@ -13,7 +13,10 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const CHECK_BYTES: u64 = 1024 * 1024;
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 const CHUNK_BYTES: usize = 16 * 1024;
-const QUEUE_CHUNKS: usize = 512;
+const QUEUE_BATCHES: usize = 512;
+const BATCH_BYTES: usize = 4 * 1024;
+const BATCH_RECORDS: usize = 32;
+const BATCH_DELAY: Duration = Duration::from_millis(5);
 const FILE_BUFFER: usize = 128 * 1024;
 
 #[derive(Clone, Copy)]
@@ -59,8 +62,12 @@ impl Notice {
 }
 
 pub struct CaptureSession {
-    sender: Option<Sender<CaptureRecord>>,
+    sender: Option<Sender<Vec<CaptureRecord>>>,
+    batch: Vec<CaptureRecord>,
+    batch_bytes: usize,
+    batch_since: Option<Instant>,
     completion: Receiver<()>,
+    worker: Option<std::thread::JoinHandle<()>>,
     notice: Arc<Notice>,
 }
 
@@ -75,7 +82,7 @@ impl CaptureSession {
         }
         let port = port.to_owned();
         let preferences = preferences.clone();
-        let (sender, records) = flume::bounded(QUEUE_CHUNKS);
+        let (sender, records) = flume::bounded(QUEUE_BATCHES);
         let (complete, completion) = flume::bounded(1);
         let notice = Arc::new(Notice {
             notified: AtomicBool::new(false),
@@ -83,50 +90,93 @@ impl CaptureSession {
             callback: Box::new(notify),
         });
         let worker_notice = Arc::clone(&notice);
-        if let Err(err) = std::thread::Builder::new()
+        let worker = match std::thread::Builder::new()
             .name("serial-capture".to_owned())
             .spawn(move || {
                 capture_worker(&preferences, &port, records, &worker_notice);
                 let _ = complete.try_send(());
-            })
-        {
-            notice.error(format_args!("无法启动保存线程：{err}"));
-            return None;
-        }
+            }) {
+            Ok(worker) => worker,
+            Err(err) => {
+                notice.error(format_args!("无法启动保存线程：{err}"));
+                return None;
+            }
+        };
         Some(Self {
             sender: Some(sender),
+            batch: Vec::new(),
+            batch_bytes: 0,
+            batch_since: None,
             completion,
+            worker: Some(worker),
             notice,
         })
     }
 
     pub fn record(&mut self, direction: CaptureDirection, time: DateTime<Local>, bytes: &[u8]) {
-        let Some(sender) = &self.sender else { return };
         for chunk in bytes.chunks(CHUNK_BYTES) {
-            match sender.try_send(CaptureRecord {
+            if self.batch_bytes + chunk.len() > BATCH_BYTES {
+                self.flush_batch();
+            }
+            if self.sender.is_none() {
+                return;
+            }
+            self.batch_since.get_or_insert_with(Instant::now);
+            self.batch_bytes += chunk.len();
+            self.batch.push(CaptureRecord {
                 direction,
                 time,
                 bytes: chunk.to_vec(),
-            }) {
-                Ok(()) => {}
-                Err(TrySendError::Full(_)) => {
-                    self.notice.interrupted.store(true, Ordering::Release);
-                    self.sender = None;
-                    self.notice.error("保存队列已满，随后收发的字节没有保存");
-                    return;
-                }
-                Err(TrySendError::Disconnected(_)) => {
-                    self.sender = None;
-                    self.notice.error("保存线程已退出");
-                    return;
-                }
+            });
+            if self.batch_bytes >= BATCH_BYTES || self.batch.len() == BATCH_RECORDS {
+                self.flush_batch();
+            }
+        }
+    }
+
+    pub fn flush_due(&mut self) {
+        if self
+            .batch_since
+            .is_some_and(|since| since.elapsed() >= BATCH_DELAY)
+        {
+            self.flush_batch();
+        }
+    }
+
+    fn flush_batch(&mut self) {
+        let Some(sender) = &self.sender else { return };
+        if self.batch.is_empty() {
+            return;
+        }
+        self.batch_since = None;
+        self.batch_bytes = 0;
+        match sender.try_send(std::mem::take(&mut self.batch)) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                self.notice.interrupted.store(true, Ordering::Release);
+                self.sender = None;
+                self.notice.error("保存队列已满，部分收发字节没有保存");
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                self.sender = None;
+                self.notice.error("保存线程已退出");
             }
         }
     }
 
     pub fn finish(mut self) {
-        self.sender = None;
-        match self.completion.recv_timeout(DRAIN_TIMEOUT) {
+        let deadline = Instant::now() + DRAIN_TIMEOUT;
+        if let Some(sender) = self.sender.take() {
+            if !self.batch.is_empty()
+                && sender
+                    .send_deadline(std::mem::take(&mut self.batch), deadline)
+                    .is_err()
+            {
+                self.notice.interrupted.store(true, Ordering::Release);
+                self.notice.error("最后一批收发数据未能提交到保存线程");
+            }
+        }
+        match self.completion.recv_deadline(deadline) {
             Ok(()) => {}
             Err(flume::RecvTimeoutError::Timeout) => {
                 self.notice.interrupted.store(true, Ordering::Release);
@@ -134,6 +184,11 @@ impl CaptureSession {
                     .error("等待保存队列写完超时，目录中可能有未完成的 .partial 文件");
             }
             Err(flume::RecvTimeoutError::Disconnected) => self.notice.error("保存线程意外退出"),
+        }
+        // Closed was already posted. Keep the capture worker tied to the owning
+        // serial worker even after warning about a slow disk; exit still has a deadline.
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
         }
     }
 }
@@ -172,7 +227,7 @@ impl Default for CaptureLimits {
 fn capture_worker(
     preferences: &CapturePreferences,
     port: &str,
-    records: Receiver<CaptureRecord>,
+    records: Receiver<Vec<CaptureRecord>>,
     notice: &Notice,
 ) {
     let directory = match preferences.prepare_directory().and_then(|base| {
@@ -206,7 +261,7 @@ fn run_capture(
     directory: &Path,
     modes: CaptureModes,
     limits: CaptureLimits,
-    records: &Receiver<CaptureRecord>,
+    records: &Receiver<Vec<CaptureRecord>>,
     notice: &Notice,
     probe: &mut impl FnMut(&Path) -> io::Result<u64>,
 ) -> io::Result<()> {
@@ -221,7 +276,11 @@ fn run_capture(
                 maintenance = now + CHECK_INTERVAL;
             }
             match records.recv_deadline(maintenance) {
-                Ok(record) => writer.write(&record, Instant::now(), probe)?,
+                Ok(batch) => {
+                    for record in batch {
+                        writer.write(&record, Instant::now(), probe)?;
+                    }
+                }
                 Err(flume::RecvTimeoutError::Timeout) => {}
                 Err(flume::RecvTimeoutError::Disconnected) => break,
             }
@@ -233,7 +292,12 @@ fn run_capture(
         let _ = writer.finish_segment(false);
         return Err(err);
     }
-    writer.finish_segment(!notice.interrupted.load(Ordering::Acquire))
+    let complete = !notice.interrupted.load(Ordering::Acquire);
+    if let Err(error) = writer.flush_text_tails(probe, complete) {
+        let _ = writer.finish_segment(false);
+        return Err(error);
+    }
+    writer.finish_segment(complete && !notice.interrupted.load(Ordering::Acquire))
 }
 
 fn new_session_dir(base: &Path, port: &str) -> io::Result<PathBuf> {
@@ -272,6 +336,8 @@ struct CaptureWriter<'a> {
     checked: Instant,
     bytes_since_check: u64,
     text: Vec<u8>,
+    text_tails: [Option<CaptureRecord>; 2],
+    text_input: Vec<u8>,
 }
 
 impl<'a> CaptureWriter<'a> {
@@ -286,6 +352,8 @@ impl<'a> CaptureWriter<'a> {
             checked: now,
             bytes_since_check: 0,
             text: Vec::new(),
+            text_tails: [None, None],
+            text_input: Vec::new(),
         }
     }
 
@@ -301,7 +369,7 @@ impl<'a> CaptureWriter<'a> {
             0
         };
         if self.modes.readable {
-            encode_line(&mut self.text, record)?;
+            self.encode_text_record(record)?;
         }
         let text_length = if self.modes.readable {
             self.text.len() as u64
@@ -343,7 +411,7 @@ impl<'a> CaptureWriter<'a> {
                 &record.bytes,
             )?;
         }
-        if self.modes.readable {
+        if text_length != 0 {
             Self::write_file(
                 &mut self.files[2],
                 self.directory,
@@ -353,6 +421,60 @@ impl<'a> CaptureWriter<'a> {
             )?;
         }
         self.bytes_since_check += incoming;
+        Ok(())
+    }
+
+    fn encode_text_record(&mut self, record: &CaptureRecord) -> io::Result<()> {
+        let tail = &mut self.text_tails[record.direction.file()];
+        let previous = tail.take();
+        let time = previous
+            .as_ref()
+            .map_or(record.time, |previous| previous.time);
+        let bytes = if let Some(previous) = previous {
+            self.text_input.clear();
+            self.text_input.extend(previous.bytes);
+            self.text_input.extend_from_slice(&record.bytes);
+            self.text_input.as_slice()
+        } else {
+            &record.bytes
+        };
+        let end = bytes.len() - incomplete_utf8_suffix(bytes);
+        self.text.clear();
+        if end != 0 {
+            encode_line(&mut self.text, time, record.direction, &bytes[..end])?;
+        }
+        if end != bytes.len() {
+            *tail = Some(CaptureRecord {
+                direction: record.direction,
+                time: if end == 0 { time } else { record.time },
+                bytes: bytes[end..].to_vec(),
+            });
+        }
+        Ok(())
+    }
+
+    fn flush_text_tails(
+        &mut self,
+        probe: &mut impl FnMut(&Path) -> io::Result<u64>,
+        complete: bool,
+    ) -> io::Result<()> {
+        for record in std::mem::take(&mut self.text_tails).into_iter().flatten() {
+            encode_line(&mut self.text, record.time, record.direction, &record.bytes)?;
+            let incoming = self.text.len() as u64;
+            let now = Instant::now();
+            if self.file_length(2) + incoming > self.limits.segment_bytes {
+                self.finish_segment(complete)?;
+                self.segment += 1;
+            }
+            self.check_space(incoming, now, probe)?;
+            Self::write_file(
+                &mut self.files[2],
+                self.directory,
+                self.segment,
+                2,
+                &self.text,
+            )?;
+        }
         Ok(())
     }
 
@@ -465,15 +587,36 @@ impl CaptureFile {
     }
 }
 
-fn encode_line(output: &mut Vec<u8>, record: &CaptureRecord) -> io::Result<()> {
+fn incomplete_utf8_suffix(bytes: &[u8]) -> usize {
+    let start = bytes.len().saturating_sub(3);
+    for offset in (start..bytes.len()).rev() {
+        let first = bytes[offset];
+        if first & 0xc0 != 0x80 {
+            if first >= 0xc2
+                && std::str::from_utf8(&bytes[offset..]).is_err_and(|err| err.error_len().is_none())
+            {
+                return bytes.len() - offset;
+            }
+            break;
+        }
+    }
+    0
+}
+
+fn encode_line(
+    output: &mut Vec<u8>,
+    time: DateTime<Local>,
+    direction: CaptureDirection,
+    bytes: &[u8],
+) -> io::Result<()> {
     output.clear();
     write!(
         output,
         "[{}] {} ",
-        record.time.format("%Y-%m-%d %H:%M:%S%.3f"),
-        record.direction.text()
+        time.format("%Y-%m-%d %H:%M:%S%.3f"),
+        direction.text()
     )?;
-    for chunk in record.bytes.utf8_chunks() {
+    for chunk in bytes.utf8_chunks() {
         for ch in chunk.valid().chars() {
             match ch {
                 '\\' => output.extend_from_slice(b"\\\\"),
@@ -726,7 +869,11 @@ mod tests {
         let reported = Arc::clone(&warnings);
         let mut session = CaptureSession {
             sender: Some(sender),
+            batch: Vec::new(),
+            batch_bytes: 0,
+            batch_since: None,
             completion,
+            worker: None,
             notice: Arc::new(Notice {
                 notified: AtomicBool::new(false),
                 interrupted: AtomicBool::new(false),
@@ -734,7 +881,9 @@ mod tests {
             }),
         };
         session.record(CaptureDirection::Rx, Local::now(), b"already queued");
+        session.flush_batch();
         session.record(CaptureDirection::Rx, Local::now(), b"not saved");
+        session.flush_batch();
         session.record(CaptureDirection::Tx, Local::now(), b"not sent to queue");
         assert!(session.notice.interrupted.load(Ordering::Acquire));
         assert_eq!(warnings.lock().unwrap().len(), 1);
@@ -759,6 +908,45 @@ mod tests {
     }
 
     #[test]
+    fn capture_decodes_split_utf8_per_direction_and_keeps_raw_bytes() {
+        let dir = TestDirectory::new();
+        let (sender, records) = flume::bounded(4);
+        for (direction, bytes) in [
+            (CaptureDirection::Rx, &[0xe4, 0xb8][..]),
+            (CaptureDirection::Tx, b"OK"),
+            (CaptureDirection::Rx, &[0xad, 0xf0]),
+        ] {
+            sender.try_send(vec![packet(direction, bytes)]).unwrap();
+        }
+        drop(sender);
+        let notice = Notice {
+            notified: AtomicBool::new(false),
+            interrupted: AtomicBool::new(false),
+            callback: Box::new(|message| panic!("{message}")),
+        };
+        run_capture(
+            &dir.0,
+            CaptureModes {
+                raw: true,
+                readable: true,
+            },
+            CaptureLimits::default(),
+            &records,
+            &notice,
+            &mut unrestricted,
+        )
+        .unwrap();
+        let log = fs::read_to_string(dir.0.join("000001.log")).unwrap();
+        assert!(log.contains(" TX OK\n"));
+        assert!(log.contains(" RX 中\n"));
+        assert!(log.ends_with(" RX \\xF0\n"));
+        assert_eq!(
+            fs::read(dir.0.join("000001-rx.bin")).unwrap(),
+            [0xe4, 0xb8, 0xad, 0xf0]
+        );
+    }
+
+    #[test]
     fn worker_drains_the_queue_on_disconnect() {
         let dir = TestDirectory::new();
         let (sender, records) = flume::bounded(2);
@@ -768,10 +956,10 @@ mod tests {
             callback: Box::new(|message| panic!("{message}")),
         };
         sender
-            .try_send(packet(CaptureDirection::Rx, b"first"))
+            .try_send(vec![packet(CaptureDirection::Rx, b"first")])
             .unwrap();
         sender
-            .try_send(packet(CaptureDirection::Rx, b"second"))
+            .try_send(vec![packet(CaptureDirection::Rx, b"second")])
             .unwrap();
         drop(sender);
         run_capture(

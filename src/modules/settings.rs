@@ -81,12 +81,19 @@ impl SettingsModule {
             return;
         }
         let (tx, rx) = flume::bounded(1);
-        self.pending = Some(PendingSelection { kind, receiver: rx });
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(task());
+        let repaint = ctx.clone();
+        let result_tx = tx.clone();
+        if let Err(error) = std::thread::Builder::new()
+            .name("comet-picker".to_owned())
+            .spawn(move || {
+                let _ = result_tx.try_send(task());
+                repaint.request_repaint();
+            })
+        {
+            let _ = tx.try_send(Err(format!("无法启动文件选择线程：{error}")));
             ctx.request_repaint();
-        });
+        }
+        self.pending = Some(PendingSelection { kind, receiver: rx });
     }
 
     fn browse(&mut self, ctx: &egui::Context, kind: Picker, folder: Option<PathBuf>) {
@@ -923,9 +930,7 @@ fn parse_theme_file(path: &Path) -> Result<ThemeConfig, String> {
 fn parse_theme(json: &str) -> Result<ThemeConfig, String> {
     let theme: ThemeConfig =
         serde_json::from_str(json).map_err(|error| format!("主题格式无效：{error}"))?;
-    if theme.title_bar_height == 0 || theme.heading_font_size == 0 || theme.body_font_size == 0 {
-        return Err("标题栏高度和字号必须大于 0".to_owned());
-    }
+    theme.validate().map_err(str::to_owned)?;
     Ok(theme)
 }
 

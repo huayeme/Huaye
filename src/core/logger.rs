@@ -101,19 +101,32 @@ fn cleanup_old_logs(log_dir: &std::path::Path, max_age_days: u64) {
         }
         let path = entry.path();
         let name = entry.file_name();
-        if !name
-            .to_str()
-            .is_some_and(|name| name.starts_with(LOG_PREFIX) && name.ends_with(".log"))
-        {
+        if !name.to_str().is_some_and(is_comet_log_name) {
             continue;
         }
-        if let Ok(meta) = path.metadata() {
-            let modified = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-            if modified < cutoff {
-                let _ = fs::remove_file(&path);
-            }
+        if entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|modified| modified < cutoff)
+        {
+            let _ = fs::remove_file(path);
         }
     }
+}
+
+fn is_comet_log_name(name: &str) -> bool {
+    let Some((timestamp, pid)) = name
+        .strip_prefix(LOG_PREFIX)
+        .and_then(|s| s.strip_suffix(".log"))
+        .and_then(|s| s.rsplit_once('_'))
+    else {
+        return false;
+    };
+    timestamp.len() == 19
+        && !pid.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && pid.parse::<u32>().is_ok()
+        && chrono::NaiveDateTime::parse_from_str(timestamp, "%Y%m%d_%H%M%S_%3f").is_ok()
 }
 
 #[cfg(test)]
@@ -129,11 +142,12 @@ mod tests {
             .join("logs")
             .join(std::process::id().to_string());
         fs::create_dir_all(&directory).unwrap();
-        let expired = directory.join("comet_20210101_120000_123.log");
-        let recent = directory.join("comet_20210109_120000_123.log");
+        let expired = directory.join("comet_20210101_120000_000_123.log");
+        let recent = directory.join("comet_20210109_120000_000_123.log");
         let previous = directory.join("previous_20210101_120000_123.log");
+        let manual = directory.join("comet_manual_backup.log");
         let old_time = SystemTime::now() - Duration::from_secs(8 * 24 * 3600);
-        for path in [&expired, &previous] {
+        for path in [&expired, &previous, &manual] {
             fs::File::create(path)
                 .unwrap()
                 .set_modified(old_time)
@@ -142,6 +156,7 @@ mod tests {
         fs::File::create(&recent).unwrap();
         cleanup_old_logs(&directory, 7);
         assert!(!expired.exists());
+        fs::remove_file(manual).unwrap();
         fs::remove_file(previous).unwrap();
         fs::remove_file(recent).unwrap();
         fs::remove_dir(directory).unwrap();

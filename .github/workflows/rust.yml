@@ -1,13 +1,32 @@
-name: Cross-Compile Windows App
+name: Test and Build Comet
 
 on:
   push:
-    branches: [ "main" ] # 你可以根据需要修改触发分支
+    branches: [ "main" ]
   pull_request:
     branches: [ "main" ]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  check-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Rust toolchain
+        run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked --all-targets
+
   build-windows:
+    needs: check-windows
     runs-on: ubuntu-latest
 
     steps:
@@ -23,10 +42,10 @@ jobs:
           sudo ln -sf /usr/bin/x86_64-w64-mingw32-windres /usr/local/bin/windres
 
       # 2. 安装 Rust 并添加 Windows GNU 目标平台
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-gnu
+      - name: Install pinned Rust toolchain and Windows GNU target
+        run: |
+          rustup show
+          rustup target add x86_64-pc-windows-gnu
 
       # 3. 设置 Rust 缓存 (可选，但能大幅加快后续构建速度)
       - name: Cache dependencies
@@ -52,4 +71,5 @@ jobs:
             target/x86_64-pc-windows-gnu/release/comet.exe
             target/x86_64-pc-windows-gnu/release/MingCute-LICENSE.txt
             LICENSE
+            THIRD_PARTY_NOTICES.md
           if-no-files-found: error

@@ -18,6 +18,7 @@ pub struct StoredCommand {
     pub format: DisplayMode,
 }
 
+#[derive(Clone)]
 pub struct CommandStore {
     path: PathBuf,
     snapshot: Option<Vec<u8>>,
@@ -63,9 +64,6 @@ impl CommandStore {
         if entries.len() > MAX_COMMANDS || bytes.len() as u64 > MAX_BOOK_BYTES {
             return Err("常用命令已超出保存容量".to_owned());
         }
-        if self.snapshot.as_deref() == Some(&bytes) {
-            return Ok(());
-        }
         // A stable lock coordinates writers. Each edit writes to a new temporary file.
         let lock_path = self.path.with_extension("json.lock");
         let lock_path = resolve_portable_path(&lock_path)
@@ -87,10 +85,13 @@ impl CommandStore {
         {
             return Err("常用命令已在其他窗口中修改，请重新打开面板后再编辑".to_owned());
         }
-        write_atomic(&self.path, &bytes, None).map_err(|err| format!("常用命令保存失败: {err}"))?;
+        if self.snapshot.as_deref() != Some(&bytes) {
+            write_atomic(&self.path, &bytes, None)
+                .map_err(|err| format!("常用命令保存失败: {err}"))?;
+            self.snapshot = Some(bytes);
+            self.legacy_snapshot = None;
+        }
         self.entries = entries;
-        self.snapshot = Some(bytes);
-        self.legacy_snapshot = None;
         Ok(())
     }
 }

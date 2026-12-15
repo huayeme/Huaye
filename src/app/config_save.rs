@@ -1,5 +1,6 @@
-use crate::core::config::AppConfig;
+use crate::core::config::{AppConfig, ConfigFile};
 use eframe::egui;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
@@ -20,10 +21,14 @@ pub(super) struct ConfigSaver {
     changed_at: Option<Instant>,
     in_flight: Option<flume::Receiver<SaveResult>>,
     retry_at: Option<Instant>,
-    failure_reported: bool,
+    failure: Option<String>,
 }
 
 impl ConfigSaver {
+    pub(super) fn failure(&self) -> Option<&str> {
+        self.failure.as_deref()
+    }
+
     pub(super) fn mark_dirty(&mut self, now: Instant) {
         self.changed_at = Some(now);
     }
@@ -31,6 +36,7 @@ impl ConfigSaver {
     pub(super) fn update(
         &mut self,
         ctx: &egui::Context,
+        file: Arc<ConfigFile>,
         snapshot: impl FnOnce() -> AppConfig,
     ) -> Option<String> {
         let now = Instant::now();
@@ -45,7 +51,7 @@ impl ConfigSaver {
         }
 
         let config = snapshot();
-        if let Err(message) = self.start(ctx.clone(), move || config.save()) {
+        if let Err(message) = self.start(ctx.clone(), move || file.save(&config)) {
             ctx.request_repaint_after(SAVE_RETRY_DELAY);
             return self.completed(now, Err(message));
         }
@@ -84,13 +90,13 @@ impl ConfigSaver {
         match result {
             Ok(()) => {
                 self.retry_at = None;
-                self.failure_reported = false;
+                self.failure = None;
                 None
             }
             Err(message) => {
                 self.changed_at.get_or_insert(now);
                 self.retry_at = Some(now + SAVE_RETRY_DELAY);
-                let already_reported = std::mem::replace(&mut self.failure_reported, true);
+                let already_reported = self.failure.replace(message.clone()).is_some();
                 (!already_reported).then_some(message)
             }
         }
