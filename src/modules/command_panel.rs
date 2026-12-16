@@ -6,6 +6,8 @@ use crate::core::events::AppEvent;
 use crate::core::theme::ThemeConfig;
 use eframe::egui;
 use flume::{Receiver, Sender, TryRecvError};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 type StoreResult = Result<CommandStore, String>;
@@ -27,15 +29,61 @@ enum Dialog {
     },
 }
 
+struct PendingSend {
+    accepted: Arc<AtomicUsize>,
+    total: usize,
+}
+
 #[derive(Default)]
 pub(super) struct CommandPanel {
     store: Option<Arc<CommandStore>>,
     dialog: Option<Dialog>,
     pending: Option<Receiver<StoreResult>>,
     needs_load: bool,
+    pending_sends: VecDeque<PendingSend>,
 }
 
 impl CommandPanel {
+    #[cfg(test)]
+    pub(super) fn from_test_store(store: CommandStore) -> Self {
+        Self {
+            store: Some(Arc::new(store)),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn track_send(&mut self, accepted: Arc<AtomicUsize>, total: usize) {
+        self.pending_sends
+            .push_back(PendingSend { accepted, total });
+    }
+
+    pub(super) fn send_drained(&mut self) {
+        self.pending_sends.pop_front();
+    }
+
+    pub(super) fn pending_send_count(&self) -> usize {
+        self.pending_sends.len()
+    }
+
+    pub(super) fn unfinished_sends(&mut self) -> Option<String> {
+        // The worker waits for each command to drain before starting the next.
+        let first = self.pending_sends.front()?;
+        let accepted = first.accepted.load(Ordering::Relaxed);
+        let total = first.total;
+        let pending = self.pending_send_count();
+        self.pending_sends.clear();
+        if accepted == 0 {
+            return Some(format!("有 {pending} 条常用命令尚未写入驱动"));
+        }
+        let mut message = format!(
+            "一条常用命令未确认排空，驱动已接受 {accepted}/{total} 字节，重发前请确认设备已收到的数据"
+        );
+        if pending > 1 {
+            message.push_str(&format!("。另有 {} 条常用命令尚未写入驱动", pending - 1));
+        }
+        Some(message)
+    }
+
     pub(super) fn request_load(&mut self) {
         if self.pending.is_none() {
             self.needs_load = true;
@@ -108,6 +156,7 @@ impl CommandPanel {
         t: &ThemeConfig,
         connected: bool,
         can_add_timer: bool,
+        append_crlf: bool,
         tx: &Sender<AppEvent>,
     ) -> Option<CommandAction> {
         if std::mem::take(&mut self.needs_load) {
@@ -144,6 +193,17 @@ impl CommandPanel {
                 ui.label(controls::secondary(t, "保存后可一键填入或发送"));
             });
         }
+        let pending = self.pending_send_count();
+        let crlf_hint = if append_crlf {
+            "按左侧发送设置追加 CRLF"
+        } else {
+            "左侧发送设置中的追加 CRLF 已关闭"
+        };
+        let send_status = if pending == 0 {
+            "发送后等待驱动输出队列排空。设备接收情况以设备应答为准".to_owned()
+        } else {
+            format!("{pending} 条常用命令等待驱动排空。设备接收情况以设备应答为准")
+        };
         let mut action = None;
         for (index, command) in store.entries.iter().enumerate() {
             ui.push_id(index, |ui| {
@@ -196,11 +256,14 @@ impl CommandPanel {
                             {
                                 action = Some(CommandAction::Fill(command.clone()));
                             }
-                            if ui
+                            let send = ui
                                 .add_enabled(connected, egui::Button::new("发送"))
-                                .on_disabled_hover_text("请先打开串口")
-                                .clicked()
-                            {
+                                .on_hover_text(format!(
+                                    "按保存的 {} 格式发送，{crlf_hint}\n{send_status}",
+                                    format_label(command.format),
+                                ))
+                                .on_disabled_hover_text("请先打开串口");
+                            if controls::button_activated(&send) {
                                 action = Some(CommandAction::Send(command.clone()));
                             }
                             if ui

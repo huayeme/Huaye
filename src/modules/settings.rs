@@ -246,7 +246,7 @@ impl SettingsModule {
                 );
                 ui.add_space(12.);
                 ui.spacing_mut().item_spacing.y = 4.;
-                controls::scroll_area(egui::ScrollArea::vertical())
+                controls::barless_scroll_area(egui::ScrollArea::vertical())
                     .min_scrolled_height(0.)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -527,7 +527,7 @@ impl SettingsModule {
                         theme,
                         searching,
                         Category::Serial,
-                        Some("在下次启动时生效。当前会话可在工作台调整。"),
+                        Some("以下偏好在下次启动时生效。本次会话请用工作台左侧串口设置中的「显示时间戳」开关。"),
                         |ui| {
                             let mut preferences = state.serial_preferences;
                             settings_box(ui, theme, |ui| {
@@ -542,7 +542,7 @@ impl SettingsModule {
                                 switch_row(
                                     ui,
                                     theme,
-                                    "显示时间戳",
+                                    "启动时显示时间戳",
                                     None,
                                     &mut preferences.show_timestamp,
                                 );
@@ -724,6 +724,7 @@ fn capture_settings(
             "单个文件上限",
             " MiB",
             &mut preferences.segment_size_mib,
+            "填写正整数。任一文件的下一条记录将超过上限时，同段文件一起切换。",
         );
         divider(ui, theme);
         limit_row(
@@ -732,15 +733,23 @@ fn capture_settings(
             "分段时长",
             " 分钟",
             &mut preferences.segment_duration_minutes,
+            "填写正整数。从每段首次写入起计时，到时后同段文件一起切换。",
         );
     });
     ui.add_space(4.);
     ui.collapsing("保存说明", |ui| {
         detail_label(
             ui,
-            "启用任一格式后，每次连接单独建档。BIN 分开保存接收与发送，日志保留时间与方向。",
+            "每次连接创建新目录，段号从 000001 开始。同段的接收 BIN、发送 BIN 和 UTF-8 日志共用段号。",
         );
-        detail_label(ui, "任一文件即将超过上限，或达到分段时长时，开始新一段。");
+        detail_label(
+            ui,
+            "下一条记录会使任一文件超过上限，或从本段首次写入起达到分段时长时，同段文件一起切换。",
+        );
+        detail_label(
+            ui,
+            "日志的时间、方向和转义也占字节。切换时，同段的其他文件可能仍小于上限。",
+        );
         detail_label(ui, "可用空间低于 256 MiB 时停止保存并提示，已有文件保留。");
     });
     browse
@@ -761,6 +770,7 @@ fn limit_row(
     label: &str,
     unit: &'static str,
     value: &mut u32,
+    help: &str,
 ) {
     let width = (ui.available_width() * 0.56).clamp(84., 126.);
     setting_row(ui, theme, label, None, width, |ui| {
@@ -797,7 +807,7 @@ fn limit_row(
                 data.remove::<String>(draft_id);
             }
         });
-        response.on_hover_text("输入大于或等于 1 的整数");
+        response.on_hover_text(help);
     });
 }
 
@@ -957,6 +967,7 @@ fn sidebar_item(
         egui::vec2(ui.available_width(), height),
         egui::Sense::click(),
     );
+    controls::reveal_on_focus(&response);
     response.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::Role::Button,
@@ -1069,7 +1080,7 @@ mod tests {
                 [
                     "接收格式",
                     "追加 CRLF",
-                    "在下次启动时生效。当前会话可在工作台调整。",
+                    "以下偏好在下次启动时生效。本次会话请用工作台左侧串口设置中的「显示时间戳」开关。",
                     "HEX",
                 ],
             ),
@@ -1257,7 +1268,7 @@ mod tests {
         let ctx = egui::Context::default();
         crate::setup_custom_fonts(&ctx);
         let state = GlobalState::default();
-        let (tx, _rx) = flume::unbounded();
+        let (tx, changes) = flume::unbounded();
         let mut settings = SettingsModule {
             category: Category::Serial,
             ..Default::default()
@@ -1298,7 +1309,7 @@ mod tests {
         for (text, center) in [
             "接收格式",
             "发送格式",
-            "显示时间戳",
+            "启动时显示时间戳",
             "自动滚动",
             "追加 CRLF",
         ]
@@ -1311,6 +1322,36 @@ mod tests {
                 "{text}: {text_center} vs. {center}"
             );
         }
+        let timestamp = painted_text(&output, "启动时显示时间戳")
+            .visual_bounding_rect()
+            .center();
+        for pressed in [true, false] {
+            render(
+                &ctx,
+                &mut settings,
+                &state,
+                &tx,
+                window,
+                vec![
+                    egui::Event::PointerMoved(timestamp),
+                    egui::Event::PointerButton {
+                        pos: timestamp,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert!(matches!(
+            changes.try_recv(),
+            Ok(AppEvent::UpdateSerialPreferences(preferences))
+                if preferences == (crate::core::config::SerialPreferences {
+                    show_timestamp: true,
+                    ..state.serial_preferences
+                })
+        ));
+        assert!(changes.is_empty());
     }
 
     #[test]
@@ -1384,6 +1425,49 @@ mod tests {
         ));
         assert_eq!(settings.category, Category::Serial);
         assert!(settings.query.is_empty());
+    }
+
+    #[test]
+    fn settings_navigation_scrolls_without_painting_a_scrollbar() {
+        let ctx = egui::Context::default();
+        crate::setup_custom_fonts(&ctx);
+        let (tx, _rx) = flume::unbounded();
+        let state = GlobalState {
+            theme: ThemeConfig {
+                body_font_size: 18,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut settings = SettingsModule::default();
+        let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(352., 220.));
+        let sidebar_width = ((window.width() - 50.) * 0.24).clamp(76., 190.);
+        let edge = 25. + sidebar_width - (sidebar_width * 0.075).clamp(4., 14.);
+        let pointer = egui::Event::PointerMoved(egui::pos2(edge - 2., 120.));
+        let mut draw = |events| {
+            let frame = render(&ctx, &mut settings, &state, &tx, window, events);
+            assert!(!frame.shapes.iter().any(|item| matches!(
+                &item.shape,
+                egui::Shape::Rect(rect) if rect.fill.a() > 0
+                    && rect.rect.height() >= 12.
+                    && rect.rect.left() >= edge - 6.
+                    && (rect.rect.right() - edge).abs() < 1.
+            )));
+            frame
+        };
+        draw(vec![]);
+        for _ in 0..16 {
+            draw(vec![pointer.clone()]);
+        }
+        assert!(text_positions(&draw(vec![]), "自动保存").is_empty());
+        draw(vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0., -1000.),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert_eq!(text_positions(&draw(vec![]), "自动保存").len(), 1);
     }
 
     #[test]

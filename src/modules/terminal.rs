@@ -24,7 +24,9 @@ use sidebar::Tool;
 pub use sidebar::TITLE_COMPACT_WIDTH;
 use timer::TimerPanel;
 
-use serial::{BackgroundCommand, BackgroundEvent, EventReceiver, PortSettings, SerialWorker};
+use serial::{
+    BackgroundCommand, BackgroundEvent, EventReceiver, PortSettings, SendSource, SerialWorker,
+};
 
 const COMMON_BAUD_RATES: [&str; 13] = [
     "1200", "2400", "4800", "9600", "19200", "38400", "57600", "115200", "230400", "460800",
@@ -32,6 +34,7 @@ const COMMON_BAUD_RATES: [&str; 13] = [
 ];
 
 const MAX_PAYLOAD_BYTES: usize = 256 * 1024;
+const RX_SCROLL_ID: &str = "rx";
 
 fn format_bytes(bytes: u64) -> String {
     const UNITS: [&str; 7] = ["B", "KB", "MB", "GB", "TB", "PB", "EB"];
@@ -88,7 +91,6 @@ struct SendDraft {
     text: String,
     format: DisplayMode,
     append_crlf: bool,
-    revision: u64,
     accepted: Arc<AtomicUsize>,
     total: usize,
 }
@@ -96,10 +98,14 @@ struct SendDraft {
 impl SendDraft {
     fn unconfirmed(&self) -> String {
         format!(
-            "草稿未确认排空：驱动已接受 {} / {} B。重发前请确认设备已收到的数据。",
+            "手动发送未确认排空，驱动已接受 {}/{} 字节。重发前请确认设备已收到的数据",
             self.accepted.load(Ordering::Relaxed),
             self.total
         )
+    }
+
+    fn matches(&self, text: &str, format: DisplayMode, append_crlf: bool) -> bool {
+        self.text == text && self.format == format && self.append_crlf == append_crlf
     }
 }
 
@@ -134,12 +140,14 @@ pub struct Terminal {
     filters: TerminalFilters,
     last_rx_refresh: Option<std::time::Instant>,
     is_auto_scroll: bool,
+    rx_at_bottom: bool,
     rx_search_position: bool,
     rx_follow_pending: bool,
+    rx_reset_horizontal: bool,
 
     // C区 - 发送区状态
     tx_text: String,
-    draft_revision: u64,
+    tx_ime_baseline: Option<String>,
     pending_draft: Option<SendDraft>,
     recoverable_drafts: VecDeque<SendDraft>,
     timer: TimerPanel,
@@ -188,11 +196,13 @@ impl Default for Terminal {
             filters: TerminalFilters::default(),
             last_rx_refresh: None,
             is_auto_scroll: true,
+            rx_at_bottom: true,
             rx_search_position: false,
             rx_follow_pending: false,
+            rx_reset_horizontal: false,
 
             tx_text: String::new(),
-            draft_revision: 0,
+            tx_ime_baseline: None,
             pending_draft: None,
             recoverable_drafts: VecDeque::new(),
             timer: TimerPanel::default(),
@@ -277,10 +287,13 @@ impl Terminal {
         match result {
             Ok(ports) => {
                 self.available_ports = ports;
-                if self.connection == ConnectionState::Closed
-                    && !self.available_ports.contains(&self.selected_port)
-                {
-                    self.selected_port = self.available_ports.first().cloned().unwrap_or_default();
+                if self.connection == ConnectionState::Closed {
+                    if self.selected_port.is_empty() && !self.notify_port_scan {
+                        self.selected_port =
+                            self.available_ports.first().cloned().unwrap_or_default();
+                    } else if !self.available_ports.contains(&self.selected_port) {
+                        self.selected_port.clear();
+                    }
                 }
                 if self.notify_port_scan {
                     let _ = tx.try_send(AppEvent::ToastRequest {
@@ -307,7 +320,12 @@ impl Terminal {
 
     fn open_port(&mut self, app_tx: &Sender<AppEvent>, ctx: egui::Context) {
         if self.selected_port.is_empty() {
-            Self::error(app_tx, "请先连接设备并刷新串口列表");
+            let message = if self.available_ports.is_empty() {
+                "请先连接设备并刷新串口列表"
+            } else {
+                "请选择要打开的串口"
+            };
+            Self::error(app_tx, message);
             return;
         }
         let Ok(baud_rate) = self.baud_rate_str.trim().parse::<std::num::NonZeroU32>() else {
@@ -339,6 +357,10 @@ impl Terminal {
 
     pub fn handle_background_events(&mut self, app_tx: &Sender<AppEvent>) {
         self.commands.poll_io(app_tx);
+        self.handle_serial_events(app_tx);
+    }
+
+    fn handle_serial_events(&mut self, app_tx: &Sender<AppEvent>) {
         let (events, connected) = self.bg_rx.take();
         for event in events {
             match event {
@@ -379,7 +401,8 @@ impl Terminal {
                         self.rx_dirty = true;
                     }
                 }
-                BackgroundEvent::EditorDrained => self.pending_draft = None,
+                BackgroundEvent::SendDrained(SendSource::Editor) => self.pending_draft = None,
+                BackgroundEvent::SendDrained(SendSource::Command) => self.commands.send_drained(),
                 BackgroundEvent::TimedFinished {
                     id,
                     run,
@@ -403,19 +426,26 @@ impl Terminal {
             self.rx_dirty = true;
         }
         self.connection = ConnectionState::Closed;
+        if !self.available_ports.contains(&self.selected_port) {
+            self.selected_port.clear();
+        }
         self.timer.disconnect();
+        let mut issues = Vec::new();
+        if let Some(error) = error {
+            issues.push(error);
+        }
         if let Some(draft) = self.pending_draft.take() {
-            Self::error(app_tx, &draft.unconfirmed());
-            if self.tx_text.is_empty() && self.draft_revision == draft.revision {
-                self.tx_text = draft.text;
-                self.tx_display_mode = draft.format;
-                self.add_crlf = draft.append_crlf;
-            } else {
+            issues.push(draft.unconfirmed());
+            let text = self.tx_ime_baseline.as_deref().unwrap_or(&self.tx_text);
+            if !draft.matches(text, self.tx_display_mode, self.add_crlf) {
                 self.recoverable_drafts.push_back(draft);
             }
         }
-        if let Some(error) = error {
-            Self::error(app_tx, &error);
+        if let Some(unfinished) = self.commands.unfinished_sends() {
+            issues.push(unfinished);
+        }
+        if !issues.is_empty() {
+            Self::error(app_tx, &issues.join("\n"));
         } else if requested {
             let _ = app_tx.try_send(AppEvent::ToastRequest {
                 text: "串口已关闭".to_owned(),
@@ -441,32 +471,50 @@ impl Terminal {
         if let Some(total) = self.queue_payload(
             &self.tx_text,
             self.tx_display_mode,
-            Some(Arc::clone(&accepted)),
+            SendSource::Editor,
+            Arc::clone(&accepted),
             app_tx,
         ) {
             self.pending_draft = Some(SendDraft {
-                text: std::mem::take(&mut self.tx_text),
+                text: self.tx_text.clone(),
                 format: self.tx_display_mode,
                 append_crlf: self.add_crlf,
-                revision: self.draft_revision,
                 accepted,
                 total,
             });
         }
     }
 
-    fn send_payload(&self, content: &str, format: DisplayMode, app_tx: &Sender<AppEvent>) -> bool {
-        self.queue_payload(content, format, None, app_tx).is_some()
+    fn send_payload(
+        &mut self,
+        content: &str,
+        format: DisplayMode,
+        app_tx: &Sender<AppEvent>,
+    ) -> bool {
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let Some(total) = self.queue_payload(
+            content,
+            format,
+            SendSource::Command,
+            Arc::clone(&accepted),
+            app_tx,
+        ) else {
+            return false;
+        };
+        self.commands.track_send(accepted, total);
+        true
     }
 
     fn queue_payload(
         &self,
         content: &str,
         format: DisplayMode,
-        editor: Option<Arc<AtomicUsize>>,
+        source: SendSource,
+        accepted: Arc<AtomicUsize>,
         app_tx: &Sender<AppEvent>,
     ) -> Option<usize> {
-        if !self.is_open() {
+        if let Some(reason) = self.send_unavailable() {
+            Self::error(app_tx, reason);
             return None;
         }
         let bytes = match Self::decode_payload(content, format, self.add_crlf) {
@@ -477,19 +525,26 @@ impl Terminal {
             }
         };
         let total = bytes.len();
-        self.queue_command(BackgroundCommand::Send { bytes, editor }, app_tx)
-            .then_some(total)
+        self.queue_command(
+            BackgroundCommand::Send {
+                bytes,
+                source,
+                accepted,
+            },
+            app_tx,
+        )
+        .then_some(total)
     }
 
     fn queue_command(&self, command: BackgroundCommand, app_tx: &Sender<AppEvent>) -> bool {
         match self.bg_tx.try_send(command) {
             Ok(()) => true,
             Err(flume::TrySendError::Full(_)) => {
-                Self::error(app_tx, "发送队列已满，请稍后重试");
+                Self::error(app_tx, "发送队列已满，未入队，请稍后重试");
                 false
             }
             Err(flume::TrySendError::Disconnected(_)) => {
-                Self::error(app_tx, "发送失败，请检查串口连接后重试");
+                Self::error(app_tx, "串口连接已断开，发送未入队");
                 false
             }
         }
@@ -534,8 +589,13 @@ impl Terminal {
         self.pending_draft.is_some()
     }
 
-    fn note_draft_edit(&mut self) {
-        self.draft_revision = self.draft_revision.wrapping_add(1);
+    fn send_unavailable(&self) -> Option<&'static str> {
+        match self.connection {
+            ConnectionState::Closed => Some("请先打开串口"),
+            ConnectionState::Opening => Some("正在打开串口"),
+            ConnectionState::Open => None,
+            ConnectionState::Closing => Some("正在关闭串口"),
+        }
     }
 
     fn has_recoverable_draft(&self) -> bool {
@@ -548,12 +608,13 @@ impl Terminal {
                 self.tx_text = draft.text;
                 self.tx_display_mode = draft.format;
                 self.add_crlf = draft.append_crlf;
-                self.note_draft_edit();
             }
         }
     }
 
     fn error(tx: &Sender<AppEvent>, msg: &str) {
+        // Keep serial failures diagnosable after the toast expires. Never log payloads.
+        tracing::warn!(target: "serial", "{msg}");
         let _ = tx.try_send(AppEvent::ToastRequest {
             text: msg.into(),
             is_error: true,
@@ -578,10 +639,23 @@ impl Terminal {
         }
     }
 
-    pub fn on_exit(&mut self) {
+    pub fn on_exit(&mut self, app_tx: &Sender<AppEvent>) {
         self.close_requested.store(true, Ordering::Relaxed);
         self.commands.on_exit();
         serial::wait_for_workers(&mut self.workers);
+        self.handle_serial_events(app_tx);
+        if self.connection != ConnectionState::Closed {
+            let editor_pending = self.send_pending();
+            let command_pending = self.commands.pending_send_count();
+            if editor_pending || command_pending != 0 {
+                tracing::warn!(
+                    target: "serial",
+                    editor_pending,
+                    command_pending,
+                    "应用退出前仍有发送未确认排空"
+                );
+            }
+        }
     }
 
     fn config(&mut self, ui: &mut egui::Ui, t: &ThemeConfig, tx: &Sender<AppEvent>) {
@@ -641,7 +715,7 @@ impl Terminal {
                         .find(|(k, _)| *k == self.$field)
                         .map_or("", |(_, v)| *v);
                     row(ui, $label, &mut |ui| {
-                        egui::ComboBox::from_id_salt(stringify!($field))
+                        let menu = egui::ComboBox::from_id_salt(stringify!($field))
                             .icon(controls::chevron)
                             .width(edit_w)
                             .truncate()
@@ -651,6 +725,7 @@ impl Terminal {
                                     ui.selectable_value(&mut self.$field, k, v);
                                 }
                             });
+                        controls::reveal_on_focus(&menu.response);
                     });
                 }};
             }
@@ -658,13 +733,15 @@ impl Terminal {
                 let port = if terminal.selected_port.is_empty() {
                     if terminal.port_scan.is_some() {
                         "正在刷新…"
+                    } else if !terminal.available_ports.is_empty() {
+                        "请选择串口"
                     } else {
                         "无设备"
                     }
                 } else {
                     terminal.selected_port.as_str()
                 };
-                egui::ComboBox::from_id_salt("port")
+                let menu = egui::ComboBox::from_id_salt("port")
                     .icon(controls::chevron)
                     .width(width)
                     .truncate()
@@ -677,6 +754,7 @@ impl Terminal {
                             ui.selectable_value(&mut terminal.selected_port, port.clone(), port);
                         }
                     });
+                controls::reveal_on_focus(&menu.response);
             };
             let refresh = |ui: &mut egui::Ui, terminal: &mut Self| {
                 let scanning = terminal.port_scan.is_some();
@@ -685,6 +763,7 @@ impl Terminal {
                         controls::tool(ui, t, Icon::Refresh, "刷新串口", None)
                     })
                     .inner;
+                controls::reveal_on_focus(&response);
                 if response.on_disabled_hover_text("正在刷新串口…").clicked() {
                     if let Err(error) = terminal.refresh_ports(ui.ctx(), true) {
                         Self::error(tx, &format!("无法刷新串口：{error}"));
@@ -752,14 +831,14 @@ impl Terminal {
             t.logo_color
         })
         .corner_radius(t.control_radius(egui::vec2(width, 36.)));
-        if ui
+        let response = ui
             .add_enabled_ui(!self.is_connecting() && !self.is_closing(), |ui| {
                 ui.add_sized([width, 36.], connect)
             })
             .inner
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .clicked()
-        {
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        controls::reveal_on_focus(&response);
+        if controls::button_activated(&response) {
             self.toggle_port(tx, ui.ctx().clone());
         }
         ui.add_space(6.);
@@ -774,6 +853,8 @@ impl Terminal {
                 .changed()
             {
                 self.rx_dirty = true;
+                self.refresh_rx_display();
+                self.rx_reset_horizontal = true;
             }
         });
         if controls::switch(ui, t, width, "自动滚动", &mut self.is_auto_scroll).changed() {
@@ -781,9 +862,7 @@ impl Terminal {
         }
         ui.separator();
         ui.horizontal(|ui| controls::heading(ui, t, Icon::Up, "发送设置"));
-        if controls::switch(ui, t, width, "追加 CRLF", &mut self.add_crlf).changed() {
-            self.note_draft_edit();
-        }
+        controls::switch(ui, t, width, "追加 CRLF", &mut self.add_crlf);
         ui.separator();
         ui.horizontal(|ui| controls::heading(ui, t, Icon::Chart, "传输统计"));
         for (kind, color, key, bytes) in [
@@ -800,8 +879,12 @@ impl Terminal {
                 kind.paint(ui.painter(), r.center(), 15., color);
                 label(ui, key);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(format_bytes(bytes))
-                        .on_hover_text(format!("{bytes} B"))
+                    let hint = if kind == Icon::Up {
+                        format!("{bytes} B · 驱动已接受的字节数，设备是否收到需看设备应答")
+                    } else {
+                        format!("{bytes} B")
+                    };
+                    ui.label(format_bytes(bytes)).on_hover_text(hint)
                 });
             });
         }
@@ -819,8 +902,10 @@ impl Terminal {
             ))
             .show(ui)
             .response;
+        controls::reveal_on_focus(&field.response);
         if let Some(rect) = field.rect(arrow) {
             let button = ui.interact(rect, field.id.with("rates"), egui::Sense::click());
+            controls::reveal_on_focus(&button);
             button.widget_info(|| {
                 egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "常用波特率")
             });
@@ -945,14 +1030,17 @@ impl Terminal {
         self.omitted_rx_bytes = 0;
         self.omitted_tx_bytes = 0;
         self.rx_dirty = false;
+        self.rx_at_bottom = true;
         self.rx_search_position = false;
         self.rx_follow_pending = false;
+        self.rx_reset_horizontal = false;
         self.filters.invalidate();
         self.filters.refresh(&self.cached_rx_lines);
     }
 
     fn receive(&mut self, ui: &mut egui::Ui, t: &ThemeConfig, tx: &Sender<AppEvent>) {
         let w = ui.available_width();
+        let scroll_id = ui.make_persistent_id(egui::IdSalt::new(RX_SCROLL_ID));
         self.filters.refresh(&self.cached_rx_lines);
         let filtering = self.sidebar == Some(Tool::Filter);
         let inline_summary = w >= 480.;
@@ -969,10 +1057,12 @@ impl Terminal {
                 if w < 290. {
                     ui.spacing_mut().item_spacing.x = 3.;
                 }
-                if controls::tool(ui, t, Icon::Trash, "清空收发记录", None).clicked()
+                let clear = controls::tool(ui, t, Icon::Trash, "清空收发记录", None);
+                if controls::button_activated(&clear)
                     && (!self.rx_buffer.is_empty() || self.rx_bytes != 0 || self.tx_bytes != 0)
                 {
                     self.clear_records();
+                    egui::scroll_area::State::default().store(ui.ctx(), scroll_id);
                     let _ = tx.try_send(AppEvent::ToastRequest {
                         text: "已清空收发记录".to_owned(),
                         is_error: false,
@@ -1126,35 +1216,52 @@ impl Terminal {
             let row_h = ui.text_style_height(&egui::TextStyle::Monospace);
             let row_step = row_h + ui.spacing().item_spacing.y;
             let row_count = self.filters.visible.len();
-            let jump = self.filters.take_jump(filtering);
-            let follow = std::mem::take(&mut self.rx_follow_pending) && self.is_auto_scroll;
+            // egui resolves vertical bounds after painting. Set the current bounds before
+            // virtualizing rows so a new tail or a shorter list is visible immediately.
+            let height = row_count as f32 * row_step - ui.spacing().item_spacing.y
+                + 2. * f32::from(controls::SCROLL_INSET);
+            let max_y = (height - area.height()).max(0.);
+            let reset_horizontal = std::mem::take(&mut self.rx_reset_horizontal);
+            // A timestamp toggle reveals the new line starts while keeping the current rows.
+            let jump = self
+                .filters
+                .take_jump(filtering)
+                .filter(|_| !reset_horizontal);
+            let follow_pending = std::mem::take(&mut self.rx_follow_pending) && !reset_horizontal;
+            let follow = self.is_auto_scroll
+                && (follow_pending || self.rx_at_bottom && !self.rx_search_position);
             let mut scroll = controls::scroll_area(egui::ScrollArea::both())
-                .id_salt("rx")
+                .id_salt(RX_SCROLL_ID)
                 .content_margin(egui::Margin::same(controls::SCROLL_INSET))
                 .auto_shrink([false, false])
                 .min_scrolled_height(0.)
-                .stick_to_bottom(self.is_auto_scroll && jump.is_none());
+                .stick_to_bottom(follow && jump.is_none());
+            if reset_horizontal {
+                scroll = scroll.horizontal_scroll_offset(0.);
+            }
             if let Some(jump) = jump {
                 let line = &self.cached_rx_lines[self.filters.visible[jump.row]];
                 let x = self.filters.target_x(ui, line, t, jump.bytes);
                 let y = jump.row as f32 * row_step;
                 let offset = egui::vec2(
                     (x - area.width() * 0.2).max(0.),
-                    (y - area.height() * 0.3).max(0.),
+                    (y - area.height() * 0.3).clamp(0., max_y),
                 );
                 scroll = scroll.scroll_offset(offset);
                 self.rx_search_position = true;
                 ui.ctx().request_repaint();
             } else if follow {
-                // An offset after the last row is clamped to the real bottom by egui.
-                scroll = scroll.vertical_scroll_offset(row_count as f32 * row_step);
+                scroll = scroll.vertical_scroll_offset(max_y);
                 if self.rx_search_position {
                     scroll = scroll.horizontal_scroll_offset(0.);
+                    self.rx_search_position = false;
                 }
-                self.rx_search_position = false;
-                ui.ctx().request_repaint();
+            } else if egui::scroll_area::State::load(ui.ctx(), scroll_id)
+                .is_some_and(|state| state.clamped_offset().y > max_y)
+            {
+                scroll = scroll.vertical_scroll_offset(max_y);
             }
-            scroll.show_rows(ui, row_h, row_count, |ui, rows| {
+            let output = scroll.show_rows(ui, row_h, row_count, |ui, rows| {
                 // The two-axis viewport can pan past the leading content margins.
                 // Keep the native overlay bars outside the painted data at every offset.
                 let mut clip = ui.clip_rect();
@@ -1168,6 +1275,8 @@ impl Terminal {
                     ui.add(self.filters.label(i, line, t, viewport_start));
                 }
             });
+            self.rx_at_bottom = output.state.clamped_offset().y
+                >= output.content_size.y - output.inner_rect.height() - 0.5;
         }
     }
 
@@ -1184,9 +1293,7 @@ impl Terminal {
                     };
                 controls::heading(ui, t, Icon::Send, title);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if Self::mode(ui, t, &mut self.tx_display_mode) {
-                        self.note_draft_edit();
-                    }
+                    Self::mode(ui, t, &mut self.tx_display_mode);
                 });
             });
             ui.add_space(3.);
@@ -1216,6 +1323,7 @@ impl Terminal {
         let input = egui::Rect::from_min_max(area.min, egui::pos2(send_rect.left() - gap, bottom));
         let input_radius = t.control_radius(input.size());
         let mut enter = false;
+        let mut enter_during_ime = false;
         let mut focused = false;
         let mut changed = false;
         let hex = self.tx_display_mode == DisplayMode::Hex;
@@ -1256,10 +1364,45 @@ impl Terminal {
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             let id = ui.make_persistent_id("tx_text");
-                            if ui.is_enabled() && ui.memory(|m| m.has_focus(id)) {
-                                enter = ui.input_mut(|i| {
-                                    i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter)
+                            let owns_ime = ui.is_enabled() && ui.memory(|m| m.owns_ime_events(id));
+                            if owns_ime {
+                                let mut composing = self.tx_ime_baseline.is_some();
+                                ui.input_mut(|i| {
+                                    i.events.retain(|event| match event {
+                                        egui::Event::Ime(egui::ImeEvent::Preedit {
+                                            text, ..
+                                        }) if text != "\n" && text != "\r" => {
+                                            composing = !text.is_empty();
+                                            true
+                                        }
+                                        egui::Event::Ime(egui::ImeEvent::Commit(text))
+                                            if text != "\n" && text != "\r" =>
+                                        {
+                                            composing = false;
+                                            true
+                                        }
+                                        egui::Event::Key {
+                                            key: egui::Key::Enter,
+                                            pressed: true,
+                                            repeat,
+                                            modifiers,
+                                            ..
+                                        } if modifiers.matches_exact(egui::Modifiers::CTRL) => {
+                                            if !repeat {
+                                                enter |= !composing;
+                                                enter_during_ime |= composing;
+                                            }
+                                            false
+                                        }
+                                        _ => true,
+                                    });
                                 });
+                                if composing {
+                                    self.tx_ime_baseline
+                                        .get_or_insert_with(|| self.tx_text.clone());
+                                } else {
+                                    self.tx_ime_baseline = None;
+                                }
                             }
                             let response = ui
                                 .add(
@@ -1280,7 +1423,6 @@ impl Terminal {
             }
         }
         if changed {
-            self.note_draft_edit();
             validation = Self::validate_payload(&self.tx_text, self.tx_display_mode);
             let now_invalid = !self.tx_text.is_empty() && validation.is_err();
             if now_invalid != invalid {
@@ -1303,15 +1445,11 @@ impl Terminal {
         }
         let pending = self.send_pending();
         let disabled_reason = if pending {
-            Some("正在等待串口发送确认")
-        } else if self.is_closing() {
-            Some("正在关闭串口")
-        } else if self.is_connecting() {
-            Some("正在打开串口")
-        } else if !self.is_open() {
-            Some("请先打开串口")
+            Some("正在等待驱动输出队列排空")
+        } else if self.tx_ime_baseline.is_some() {
+            Some("请先确认输入法内容")
         } else {
-            validation.err()
+            self.send_unavailable().or(validation.err())
         };
         let can_send = disabled_reason.is_none();
         let button_text = if pending { "发送中…" } else { "发送" };
@@ -1333,11 +1471,24 @@ impl Terminal {
             })
             .inner;
         if let Some(reason) = disabled_reason {
+            if enter || enter_during_ime {
+                Self::error(tx, reason);
+            }
             response
                 .on_hover_text(reason)
                 .on_disabled_hover_text(reason);
-        } else if response.on_hover_text("Ctrl + Enter").clicked() || enter {
+        } else if controls::button_activated(&response.on_hover_text("Ctrl + Enter")) || enter {
             self.send_data(tx);
+        } else if enter_during_ime {
+            Self::error(tx, "请先确认输入法内容");
+        }
+        // egui temporarily edits the backing text for preedit. When focus is
+        // lost, keep the send button blocked until the current click is over.
+        if !focused && !ui.input(|i| i.pointer.primary_down()) {
+            if let Some(baseline) = self.tx_ime_baseline.take() {
+                self.tx_text = baseline;
+                ui.ctx().request_repaint();
+            }
         }
         if let Some(rect) = stop_rect {
             self.quick_stop_timers(ui, t, rect);
@@ -1419,8 +1570,8 @@ impl Terminal {
         match action {
             Some(CommandAction::Fill(command)) => {
                 self.tx_text = command.content;
+                self.tx_ime_baseline = None;
                 self.tx_display_mode = command.format;
-                self.note_draft_edit();
                 let _ = tx.try_send(AppEvent::ToastRequest {
                     text: "已填入发送框".to_owned(),
                     is_error: false,
@@ -1480,7 +1631,7 @@ impl Terminal {
             ui.add_space(6.);
             ui.separator();
             ui.add_space(6.);
-            controls::scroll_area(egui::ScrollArea::vertical())
+            controls::barless_scroll_area(egui::ScrollArea::vertical())
                 .id_salt("settings")
                 .min_scrolled_height(0.)
                 .auto_shrink([false, false])
@@ -1502,6 +1653,432 @@ impl Terminal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn visible_text(frame: &egui::FullOutput, label: &str) -> Option<egui::Rect> {
+        frame.shapes.iter().find_map(|item| match &item.shape {
+            egui::Shape::Text(text) if text.galley.job.text == label => {
+                let bounds = text.visual_bounding_rect();
+                item.clip_rect.contains_rect(bounds).then_some(bounds)
+            }
+            _ => None,
+        })
+    }
+
+    fn wheel(delta: egui::Vec2) -> egui::Event {
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn press(key: egui::Key) -> Vec<egui::Event> {
+        [true, false]
+            .into_iter()
+            .map(|pressed| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            })
+            .collect()
+    }
+
+    fn enter_event(pressed: bool, repeat: bool, modifiers: egui::Modifiers) -> Vec<egui::Event> {
+        vec![egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed,
+            repeat,
+            modifiers,
+        }]
+    }
+
+    fn tab_to_button(label: &str, draw: &mut impl FnMut(Vec<egui::Event>) -> egui::FullOutput) {
+        draw(vec![]);
+        assert!(
+            (0..12).any(|_| {
+                draw(press(egui::Key::Tab))
+                    .platform_output
+                    .events
+                    .iter()
+                    .any(|event| {
+                        matches!(event, egui::output::OutputEvent::FocusGained(info)
+                    if info.label.as_deref() == Some(label))
+                    })
+            }),
+            "无法用 Tab 聚焦 {label}"
+        );
+    }
+
+    fn draw_key_frame(
+        ctx: &egui::Context,
+        theme: &ThemeConfig,
+        events: Vec<egui::Event>,
+        mut draw: impl FnMut(&mut egui::Ui),
+    ) -> egui::FullOutput {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(520., 245.),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                controls::apply_theme(ui, theme);
+                draw(ui);
+            },
+        );
+        output.textures_delta.clear();
+        output
+    }
+
+    #[test]
+    fn held_enter_on_send_does_not_send_again_after_driver_drain() {
+        let ctx = egui::Context::default();
+        crate::setup_custom_fonts(&ctx);
+        let theme = ThemeConfig::default();
+        let (tx, _notices) = flume::unbounded();
+        let (commands, queued) = flume::bounded(4);
+        let (events, bg_rx) = events();
+        let mut terminal = Terminal {
+            connection: ConnectionState::Open,
+            bg_tx: commands,
+            bg_rx,
+            tx_text: "read status".to_owned(),
+            ..Default::default()
+        };
+        let mut draw = |input| {
+            terminal.handle_serial_events(&tx);
+            draw_key_frame(&ctx, &theme, input, |ui| terminal.send(ui, &theme, &tx))
+        };
+        let assert_send = || {
+            assert!(matches!(queued.try_recv(),
+                Ok(BackgroundCommand::Send { bytes, source: SendSource::Editor, .. })
+                    if bytes == b"read status"));
+        };
+        tab_to_button("发送", &mut draw);
+        draw(enter_event(true, false, egui::Modifiers::NONE));
+        assert_send();
+        assert!(events.control(BackgroundEvent::SendDrained(SendSource::Editor)));
+        draw(enter_event(true, true, egui::Modifiers::NONE));
+        assert!(queued.is_empty());
+
+        draw(enter_event(false, false, egui::Modifiers::NONE));
+        draw(press(egui::Key::Space));
+        assert_send();
+    }
+
+    #[test]
+    fn modified_enter_spares_new_records_and_accesskit_can_clear_them() {
+        let ctx = egui::Context::default();
+        crate::setup_custom_fonts(&ctx);
+        let theme = ThemeConfig::default();
+        let (tx, notices) = flume::unbounded();
+        let (events, bg_rx) = events();
+        let mut terminal = Terminal {
+            connection: ConnectionState::Open,
+            bg_rx,
+            ..Default::default()
+        };
+        let mut draw = |input| {
+            terminal.handle_serial_events(&tx);
+            terminal.refresh_rx_display();
+            draw_key_frame(&ctx, &theme, input, |ui| terminal.receive(ui, &theme, &tx))
+        };
+        let record = |bytes: &[u8]| {
+            assert!(events.data(CaptureDirection::Rx, chrono::Local::now(), bytes, None));
+        };
+        let assert_cleared = || {
+            assert!(matches!(notices.try_recv(),
+                Ok(AppEvent::ToastRequest { text, is_error: false }) if text == "已清空收发记录"));
+        };
+        record(b"first sample\n");
+        assert!(visible_text(&draw(vec![]), "first sample").is_some());
+        tab_to_button("清空收发记录", &mut draw);
+        draw(press(egui::Key::Enter));
+        assert_cleared();
+
+        record(b"new sample\n");
+        assert!(visible_text(&draw(vec![]), "new sample").is_some());
+        let modified = draw(enter_event(true, false, egui::Modifiers::CTRL));
+        assert!(notices.is_empty());
+        assert!(visible_text(&modified, "new sample").is_some());
+
+        let focused = ctx.memory(|memory| memory.focused()).unwrap();
+        let cleared = draw(vec![egui::Event::AccessKitActionRequest(
+            egui::accesskit::ActionRequest {
+                action: egui::accesskit::Action::Click,
+                target_node: focused.accesskit_id(),
+                target_tree: egui::accesskit::TreeId::ROOT,
+                data: None,
+            },
+        )]);
+        assert_cleared();
+        assert!(visible_text(&cleared, "new sample").is_none());
+    }
+
+    fn click_at(
+        terminal: &mut Terminal,
+        pos: egui::Pos2,
+        draw: &mut impl FnMut(&mut Terminal, Vec<egui::Event>) -> egui::FullOutput,
+    ) -> egui::FullOutput {
+        let events = |pressed| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        draw(terminal, events(true));
+        draw(terminal, events(false))
+    }
+
+    fn visible_ink(frame: &egui::FullOutput, text: &str, word: &str) -> egui::Rect {
+        let (shape, clip) = frame
+            .shapes
+            .iter()
+            .find_map(|item| match &item.shape {
+                egui::Shape::Text(shape) if shape.galley.job.text == text => {
+                    Some((shape, item.clip_rect))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("没有画出 {text:?}"));
+        let row = &shape.galley.rows[0];
+        let mut ink = egui::Rect::NOTHING;
+        let start = text[..text.find(word).unwrap()].chars().count();
+        for (glyph, character) in row.glyphs[start..].iter().zip(word.chars()) {
+            assert_eq!(glyph.chr, character);
+            assert!(!glyph.uv_rect.is_nothing(), "{character:?}");
+            ink = ink.union(egui::Rect::from_min_size(
+                shape.pos + row.pos.to_vec2() + glyph.pos.to_vec2() + glyph.uv_rect.offset,
+                glyph.uv_rect.size,
+            ));
+        }
+        assert!(clip.contains_rect(ink), "{ink:?} crosses {clip:?}");
+        ink
+    }
+
+    #[test]
+    fn timestamp_switch_repaints_existing_and_buffered_records_in_both_formats() {
+        let time = chrono::DateTime::from_timestamp(1_700_000_000, 321_000_000)
+            .unwrap()
+            .with_timezone(&chrono::Local);
+        let stamp = format!("[{}]", time.format("%H:%M:%S.%3f"));
+        for (format, scale, old_text, blank_text, new_text) in [
+            (DisplayMode::Ascii, 1., "  A  B \t ", "", "next  row"),
+            (
+                DisplayMode::Hex,
+                1.5,
+                "20 20 41 20 20 42 20 09 20 0D 0A",
+                "0D 0A",
+                "6E 65 78 74 20 20 72 6F 77 0A",
+            ),
+        ] {
+            let ctx = egui::Context::default();
+            crate::setup_custom_fonts(&ctx);
+            let state = GlobalState::default();
+            let (tx, _notices) = flume::unbounded();
+            let (event_sender, event_receiver) = events();
+            let mut terminal = Terminal {
+                bg_rx: event_receiver,
+                rx_display_mode: format,
+                ..Terminal::default()
+            };
+            let mut layout = ThreePanelLayout::default();
+            let pause = std::cell::Cell::new(egui::Pos2::ZERO);
+            let copy = std::cell::Cell::new(egui::Pos2::ZERO);
+            let mut draw = |terminal: &mut Terminal, events| {
+                terminal.handle_serial_events(&tx);
+                let mut input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1100., 640.),
+                    )),
+                    events,
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .get_mut(&egui::ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(scale);
+                let mut frame = ctx.run_ui(input, |ui| {
+                    controls::apply_theme(ui, &state.theme);
+                    let receive = layout
+                        .compute(
+                            ui.available_rect_before_wrap(),
+                            state.theme.ui_spacing,
+                            false,
+                        )
+                        .receive;
+                    let first_tool = receive.right_top()
+                        + egui::vec2(-17., 14.)
+                        + egui::vec2(-controls::TOOL_SIZE / 2., controls::TOOL_SIZE / 2.);
+                    let gap = controls::TOOL_SIZE + ui.spacing().item_spacing.x;
+                    copy.set(first_tool - egui::vec2(gap, 0.));
+                    pause.set(first_tool - egui::vec2(2. * gap, 0.));
+                    terminal.show_content(ui, &state, &tx, &mut layout);
+                });
+                frame.textures_delta.clear();
+                frame
+            };
+            let receive = |bytes: &[u8]| {
+                assert!(event_sender.data(CaptureDirection::Rx, time, bytes, None));
+            };
+            receive(b"  A  B \t \r\n\r\n");
+            let off = draw(&mut terminal, vec![]);
+            let switch = visible_text(&off, "显示时间戳").unwrap().center();
+            assert!(visible_text(&off, old_text).is_some());
+            let on = click_at(&mut terminal, switch, &mut draw);
+            let old_timestamped = format!("{stamp} {old_text}");
+            let blank_timestamped = if blank_text.is_empty() {
+                stamp.clone()
+            } else {
+                format!("{stamp} {blank_text}")
+            };
+            let bounds = visible_ink(&on, &old_timestamped, &stamp);
+            assert_eq!(
+                visible_ink(&on, &blank_timestamped, &stamp).left(),
+                bounds.left()
+            );
+            let copied = click_at(&mut terminal, copy.get(), &mut draw);
+            assert!(copied
+                .platform_output
+                .commands
+                .iter()
+                .any(|command| matches!(
+                    command,
+                    egui::output::OutputCommand::CopyText(text)
+                        if text == &format!("{old_timestamped}\n{blank_timestamped}")
+                )));
+
+            click_at(&mut terminal, pause.get(), &mut draw);
+            assert!(terminal.paused);
+            receive(b"next  row\n");
+            let paused = click_at(&mut terminal, switch, &mut draw);
+            assert!(terminal.show_timestamp);
+            assert!(visible_text(&paused, &format!("{stamp} {new_text}")).is_none());
+            visible_ink(&paused, &old_timestamped, &stamp);
+            let resumed = click_at(&mut terminal, pause.get(), &mut draw);
+            visible_ink(&resumed, &format!("{stamp} {new_text}"), &stamp);
+            draw(&mut terminal, vec![]);
+            let off = click_at(&mut terminal, switch, &mut draw);
+            assert!(!terminal.show_timestamp);
+            assert!(visible_text(&off, old_text).is_some());
+            assert!(visible_text(&off, new_text).is_some());
+            assert!(visible_text(&off, &old_timestamped).is_none());
+            assert_eq!(terminal.cached_rx_lines[0].bytes(), b"  A  B \t \r\n");
+            assert_eq!(terminal.cached_rx_lines[1].bytes(), b"\r\n");
+            assert_eq!(terminal.cached_rx_lines[2].bytes(), b"next  row\n");
+        }
+    }
+
+    #[test]
+    fn timestamp_toggle_reveals_the_line_start_without_losing_manual_rows_or_search() {
+        let ctx = egui::Context::default();
+        crate::setup_custom_fonts(&ctx);
+        let state = GlobalState::default();
+        let (tx, _rx) = flume::unbounded();
+        let time = chrono::Local::now();
+        let stamp = format!("[{}]", time.format("%H:%M:%S.%3f"));
+        let mut terminal = Terminal {
+            sidebar: Some(Tool::Filter),
+            ..Terminal::default()
+        };
+        let long_text = "W".repeat(180);
+        let rows: Vec<_> = (0..100)
+            .map(|row| {
+                let end = if row == 70 { "needle" } else { "record" };
+                format!("{row:03} {long_text} {end}")
+            })
+            .collect();
+        terminal.rx_buffer.push(Packet::data(
+            time,
+            (rows.join("\n") + "\n").into_bytes(),
+            false,
+        ));
+        terminal.rx_dirty = true;
+        let mut layout = ThreePanelLayout::default();
+        let pointer = std::cell::Cell::new(egui::Pos2::ZERO);
+        let mut draw = |terminal: &mut Terminal, events| {
+            let mut frame = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1110., 600.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    controls::apply_theme(ui, &state.theme);
+                    pointer.set(
+                        layout
+                            .compute(
+                                ui.available_rect_before_wrap(),
+                                state.theme.ui_spacing,
+                                true,
+                            )
+                            .receive
+                            .center(),
+                    );
+                    terminal.show_content(ui, &state, &tx, &mut layout);
+                },
+            );
+            frame.textures_delta.clear();
+            frame
+        };
+        terminal.filters.set_test_search("needle");
+        let first = draw(&mut terminal, vec![]);
+        let switch = visible_text(&first, "显示时间戳").unwrap().center();
+        visible_ink(&first, &rows[70], "needle");
+
+        draw(
+            &mut terminal,
+            vec![
+                egui::Event::PointerMoved(pointer.get()),
+                wheel(egui::vec2(0., 500.)),
+            ],
+        );
+        let panned = (0..12).map(|_| draw(&mut terminal, vec![])).last().unwrap();
+        let (old_text, old_y) = panned
+            .shapes
+            .iter()
+            .find_map(|item| match &item.shape {
+                egui::Shape::Text(text)
+                    if text.galley.job.text.ends_with(" record")
+                        && text.pos.x < item.clip_rect.left() - 120.
+                        && item.clip_rect.top() + 2. < text.pos.y
+                        && text.pos.y + 20. < item.clip_rect.bottom() =>
+                {
+                    Some((text.galley.job.text.as_str(), text.pos.y))
+                }
+                _ => None,
+            })
+            .expect("旧位置同时横向偏移并离开了搜索命中行");
+        let on = click_at(&mut terminal, switch, &mut draw);
+        let ink = visible_ink(&on, &format!("{stamp} {old_text}"), &stamp);
+        assert!((old_y - ink.top()).abs() < 6., "{old_y} vs {ink:?}");
+        assert!(terminal.filters.has_search_hits());
+        terminal.filters.set_test_search(&stamp);
+        draw(&mut terminal, vec![]);
+        assert!(!terminal.filters.has_search_hits());
+
+        terminal.filters.set_test_search("needle");
+        let jumped = draw(&mut terminal, vec![]);
+        visible_ink(&jumped, &format!("{stamp} {}", rows[70]), "needle");
+    }
 
     #[test]
     fn minimum_window_keeps_the_main_controls_visible_with_and_without_the_sidebar() {
@@ -1570,6 +2147,87 @@ mod tests {
                     "tools visible {show_tools}: {label}",
                 );
             }
+        }
+    }
+
+    #[test]
+    fn compact_left_sidebar_scrolls_without_painting_a_thumb_or_track() {
+        for (width, height, scale) in [(600., 275., 1.), (500., 215., 1.5)] {
+            let ctx = egui::Context::default();
+            crate::setup_custom_fonts(&ctx);
+            let theme = ThemeConfig::default();
+            let (tx, _rx) = flume::unbounded();
+            let mut terminal = Terminal::default();
+            let mut layout = ThreePanelLayout::default();
+            let mut time = 0.;
+            let mut render = |terminal: &mut Terminal, events| {
+                time += 0.08;
+                let mut input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, height),
+                    )),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                };
+                input
+                    .viewports
+                    .get_mut(&egui::ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(scale);
+                let mut edge = 0.;
+                let mut frame = ctx.run_ui(input, |ui| {
+                    controls::apply_theme(ui, &theme);
+                    let left = layout
+                        .compute(ui.available_rect_before_wrap(), theme.ui_spacing, false)
+                        .connection;
+                    edge = left.right() - (left.width() * 0.07).min(17.);
+                    terminal.show_workbench(ui, &theme, &tx, &mut layout);
+                });
+                frame.textures_delta.clear();
+                assert!(!frame.shapes.iter().any(|item| matches!(
+                    &item.shape,
+                    egui::Shape::Rect(rect) if rect.fill.a() > 0
+                        && rect.rect.height() >= 12.
+                        && rect.rect.left() >= edge - 6.
+                        && (rect.rect.right() - edge).abs() < 1.
+                )));
+                (frame, edge)
+            };
+
+            let (first, edge) = render(&mut terminal, vec![]);
+            let first_label = visible_text(&first, "波特率").unwrap();
+            assert!(visible_text(&first, "传输统计").is_none());
+            for _ in 0..8 {
+                let events = vec![egui::Event::PointerMoved(egui::pos2(edge - 2., 100.))];
+                let (frame, _) = render(&mut terminal, events);
+                assert_eq!(visible_text(&frame, "波特率"), Some(first_label));
+            }
+            render(&mut terminal, vec![wheel(egui::vec2(0., -2000.))]);
+            let (bottom, _) = render(&mut terminal, vec![]);
+            assert!(visible_text(&bottom, "传输统计").is_some());
+
+            render(&mut terminal, vec![wheel(egui::vec2(0., 2000.))]);
+            let (top, _) = render(&mut terminal, vec![]);
+            assert_eq!(visible_text(&top, "波特率"), Some(first_label));
+            assert!(visible_text(&top, "追加 CRLF").is_none());
+            let reached_switch = (0..12).any(|_| {
+                let (tab, _) = render(&mut terminal, press(egui::Key::Tab));
+                tab.platform_output.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        egui::output::OutputEvent::FocusGained(info)
+                            if info.label.as_deref() == Some("追加 CRLF")
+                    )
+                })
+            });
+            assert!(reached_switch);
+            let (focused, _) = render(&mut terminal, vec![]);
+            assert!(visible_text(&focused, "追加 CRLF").is_some());
+            let previous = terminal.add_crlf;
+            render(&mut terminal, press(egui::Key::Space));
+            assert_ne!(terminal.add_crlf, previous);
         }
     }
 
@@ -1657,10 +2315,92 @@ mod tests {
         terminal.connection = ConnectionState::Open;
         assert!(terminal.send_payload("01 FE", DisplayMode::Hex, &app_tx));
         assert!(
-            matches!(rx.try_recv(), Ok(BackgroundCommand::Send { bytes, editor: None }) if bytes == [0x01, 0xFE, 13, 10])
+            matches!(rx.try_recv(), Ok(BackgroundCommand::Send { bytes, source: SendSource::Command, .. }) if bytes == [0x01, 0xFE, 13, 10])
         );
         assert_eq!(terminal.tx_text, "未发送草稿");
         assert_eq!(terminal.tx_bytes, 0);
+    }
+
+    #[test]
+    fn a_disconnect_reports_only_commands_that_have_not_drained() {
+        let (app_tx, toasts) = flume::unbounded();
+        let (commands, command_rx) = flume::bounded(3);
+        let (events, event_rx) = events();
+        let mut terminal = Terminal {
+            connection: ConnectionState::Open,
+            bg_tx: commands,
+            bg_rx: event_rx,
+            ..Terminal::default()
+        };
+        for content in ["already drained", "partial", "still queued"] {
+            assert!(terminal.send_payload(content, DisplayMode::Ascii, &app_tx));
+        }
+        for count in [15, 2] {
+            let BackgroundCommand::Send {
+                source: SendSource::Command,
+                accepted,
+                ..
+            } = command_rx.try_recv().unwrap()
+            else {
+                panic!("expected a command send")
+            };
+            accepted.store(count, Ordering::Relaxed);
+        }
+        assert!(events.control(BackgroundEvent::SendDrained(SendSource::Command)));
+        assert!(events.control(BackgroundEvent::Closed(Some("写入错误".to_owned()))));
+        terminal.handle_background_events(&app_tx);
+
+        let AppEvent::ToastRequest { text, is_error } = toasts.try_recv().unwrap() else {
+            panic!("expected a send failure")
+        };
+        assert!(is_error);
+        assert!(text.contains("驱动已接受 2/7 字节"));
+        assert!(text.contains("另有 1 条常用命令尚未写入驱动"));
+        assert!(!text.contains("already drained"));
+        assert!(toasts.is_empty());
+        assert!(terminal.commands.unfinished_sends().is_none());
+        assert_eq!(command_rx.len(), 1);
+    }
+
+    #[test]
+    fn exiting_checks_final_send_completions_before_reporting_unfinished_sends() {
+        let (app_tx, toasts) = flume::unbounded();
+        let (commands, command_rx) = flume::bounded(2);
+        let (events, event_rx) = events();
+        let mut terminal = Terminal {
+            connection: ConnectionState::Open,
+            bg_tx: commands,
+            bg_rx: event_rx,
+            ..Terminal::default()
+        };
+        for content in ["first", "second"] {
+            assert!(terminal.send_payload(content, DisplayMode::Ascii, &app_tx));
+        }
+        let close = Arc::clone(&terminal.close_requested);
+        let worker = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while !close.load(Ordering::Relaxed) && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            if !close.load(Ordering::Relaxed) {
+                return;
+            }
+            drop(command_rx);
+            events.control(BackgroundEvent::SendDrained(SendSource::Command));
+            events.control(BackgroundEvent::Closed(None));
+        });
+        terminal.workers.push(worker);
+
+        terminal.on_exit(&app_tx);
+
+        assert_eq!(terminal.connection, ConnectionState::Closed);
+        assert_eq!(terminal.commands.pending_send_count(), 0);
+        assert!(matches!(
+            toasts.try_recv(),
+            Ok(AppEvent::ToastRequest { text, is_error: true })
+                if text == "有 1 条常用命令尚未写入驱动"
+        ));
+        assert!(toasts.is_empty());
     }
 
     #[test]
@@ -1738,6 +2478,330 @@ mod tests {
         let text = send_text_bounds(compact, radius, large_line_height);
         assert_eq!(text.height(), large_line_height);
         assert!(text.left() + text.top() >= f32::from(radius) + 2.0);
+    }
+
+    #[test]
+    fn send_button_and_shortcut_queue_the_expected_bytes_once() {
+        for (shortcut, text, format, crlf, expected) in [
+            (
+                false,
+                "温度?",
+                DisplayMode::Ascii,
+                true,
+                "温度?\r\n".as_bytes(),
+            ),
+            (true, "00 FE", DisplayMode::Hex, false, &[0, 0xfe]),
+        ] {
+            let ctx = egui::Context::default();
+            crate::setup_custom_fonts(&ctx);
+            let theme = ThemeConfig::default();
+            let (tx, notices) = flume::unbounded();
+            let (commands, queue) = flume::bounded(2);
+            let (events, background) = events();
+            let mut term = Terminal {
+                connection: ConnectionState::Open,
+                bg_tx: commands,
+                bg_rx: background,
+                tx_text: text.into(),
+                tx_display_mode: format,
+                add_crlf: crlf,
+                ..Terminal::default()
+            };
+            let draw = |term: &mut Terminal, events| {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(480., 120.),
+                    )),
+                    events,
+                    ..Default::default()
+                };
+                let mut frame = ctx.run_ui(input, |ui| {
+                    controls::apply_theme(ui, &theme);
+                    term.send(ui, &theme, &tx);
+                });
+                frame.textures_delta.clear();
+                frame
+            };
+            draw(&mut term, vec![]);
+            let frame = draw(&mut term, vec![]);
+            let label = if shortcut { text } else { "发送" };
+            let pos = frame
+                .shapes
+                .iter()
+                .find_map(|item| match &item.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == label => {
+                        Some(text.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            let click = |pressed| {
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]
+            };
+            let enter = |pressed| egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::CTRL,
+            };
+            for pressed in [true, false] {
+                draw(&mut term, click(pressed));
+            }
+            if shortcut {
+                draw(&mut term, vec![enter(true)]);
+                assert!(notices.is_empty());
+                draw(&mut term, vec![enter(false)]);
+                draw(&mut term, vec![enter(true)]);
+                assert!(
+                    matches!(notices.try_recv(), Ok(AppEvent::ToastRequest { text, .. })
+                    if text == "正在等待驱动输出队列排空")
+                );
+            }
+            let Ok(BackgroundCommand::Send { bytes, .. }) = queue.try_recv() else {
+                panic!("未收到发送请求，shortcut={shortcut}");
+            };
+            assert_eq!(bytes, expected);
+            assert!(queue.is_empty());
+            assert!(term.send_pending());
+            assert_eq!(term.tx_text, text);
+            assert!(events.control(BackgroundEvent::SendDrained(SendSource::Editor)));
+            term.handle_background_events(&tx);
+
+            if shortcut {
+                draw(&mut term, vec![enter(true)]);
+                assert!(queue.is_empty());
+                assert!(notices.is_empty());
+                draw(&mut term, vec![enter(false)]);
+                draw(&mut term, vec![enter(true)]);
+            } else {
+                for pressed in [true, false] {
+                    draw(&mut term, click(pressed));
+                }
+            }
+            assert!(matches!(
+                queue.try_recv(),
+                Ok(BackgroundCommand::Send { bytes, source: SendSource::Editor, .. }) if bytes == expected
+            ));
+            assert!(queue.is_empty());
+            assert_eq!(term.tx_text, text);
+        }
+    }
+
+    #[test]
+    fn auto_scroll_keeps_the_latest_row_visible_on_the_first_frame() {
+        for scale in [1., 1.25, 1.5] {
+            let ctx = egui::Context::default();
+            crate::setup_custom_fonts(&ctx);
+            let theme = ThemeConfig::default();
+            let (tx, _rx) = flume::unbounded();
+            let mut term = Terminal::default();
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(510., 263.),
+                )),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(scale);
+            let mut tail = None;
+            for (count, height) in [(20, 263.), (1, 263.), (3, 224.), (10, 286.), (1, 263.)] {
+                input.screen_rect = Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(510., height),
+                ));
+                for _ in 0..count {
+                    let text = format!("温度 {}\r\n", term.rx_buffer.len());
+                    term.rx_buffer.push(Packet::data(
+                        chrono::Local::now(),
+                        text.into_bytes(),
+                        false,
+                    ));
+                }
+                term.rx_dirty = true;
+                term.refresh_rx_display();
+                let latest = format!("温度 {}", term.rx_buffer.len() - 1);
+                for _ in 0..2 {
+                    let mut frame = ctx.run_ui(input.clone(), |ui| {
+                        controls::apply_theme(ui, &theme);
+                        term.receive(ui, &theme, &tx);
+                    });
+                    frame.textures_delta.clear();
+                    let y = frame
+                        .shapes
+                        .iter()
+                        .find_map(|item| match &item.shape {
+                            egui::Shape::Text(text) if text.galley.job.text == latest => {
+                                let rect = text.visual_bounding_rect();
+                                assert!(
+                                    item.clip_rect.contains_rect(rect),
+                                    "{scale} {latest} {rect:?} {:?}",
+                                    item.clip_rect
+                                );
+                                Some(text.pos.y)
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| panic!("没有画出末行 {latest}，缩放 {scale}"));
+                    let bottom_inset = height - y;
+                    let anchor = *tail.get_or_insert(bottom_inset);
+                    assert!(
+                        (bottom_inset - anchor).abs() * scale <= 1.01,
+                        "{scale} {latest} {bottom_inset} vs {anchor}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scrolling_up_pauses_following_until_back_at_the_bottom() {
+        let ctx = egui::Context::default();
+        let theme = ThemeConfig::default();
+        let (tx, _rx) = flume::unbounded();
+        let mut term = Terminal::default();
+        let mut draw = |delta| {
+            term.rx_buffer.push(Packet::data(
+                chrono::Local::now(),
+                b"line\n".repeat(30),
+                false,
+            ));
+            term.rx_dirty = true;
+            term.refresh_rx_display();
+            let mut frame = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(510., 263.),
+                    )),
+                    events: vec![
+                        egui::Event::PointerMoved(egui::pos2(160., 160.)),
+                        wheel(egui::vec2(0., delta)),
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    controls::apply_theme(ui, &theme);
+                    term.receive(ui, &theme, &tx);
+                },
+            );
+            frame.textures_delta.clear();
+            term.rx_at_bottom
+        };
+        assert!(draw(0.));
+        assert!(!draw(90.));
+        assert!(!draw(0.));
+        assert!(draw(-10000.));
+        assert!(draw(0.));
+    }
+
+    #[test]
+    fn shorter_filtered_records_and_clearing_repaint_at_a_valid_offset() {
+        let ctx = egui::Context::default();
+        crate::setup_custom_fonts(&ctx);
+        let theme = ThemeConfig::default();
+        let (tx, notices) = flume::unbounded();
+        let time = chrono::Local::now();
+        let mut term = Terminal {
+            is_auto_scroll: false,
+            ..Terminal::default()
+        };
+        let add_records = |term: &mut Terminal, records: String| {
+            term.rx_buffer
+                .push(Packet::data(time, records.into_bytes(), false));
+            term.rx_dirty = true;
+            term.refresh_rx_display();
+        };
+        let draw = |term: &mut Terminal, events| {
+            let mut scroll_id = None;
+            let mut clear = egui::Pos2::ZERO;
+            let mut frame = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(520., 245.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    controls::apply_theme(ui, &theme);
+                    let half = controls::TOOL_SIZE / 2.;
+                    clear = ui.max_rect().right_top() + egui::vec2(-half, half);
+                    scroll_id = Some(ui.make_persistent_id(egui::IdSalt::new(RX_SCROLL_ID)));
+                    term.receive(ui, &theme, &tx);
+                },
+            );
+            frame.textures_delta.clear();
+            let offset = egui::scroll_area::State::load(&ctx, scroll_id.unwrap())
+                .map(|state| state.clamped_offset());
+            (frame, offset, clear)
+        };
+        let scroll = |term: &mut Terminal, delta| {
+            draw(
+                term,
+                vec![
+                    egui::Event::PointerMoved(egui::pos2(200., 140.)),
+                    wheel(delta),
+                ],
+            )
+        };
+
+        add_records(
+            &mut term,
+            format!("keep A\nkeep B\n{}", "old\n".repeat(100)),
+        );
+        draw(&mut term, vec![]);
+        assert!(scroll(&mut term, egui::vec2(0., -2000.)).1.unwrap().y > 500.);
+        term.filters.set_test_inclusion("keep");
+        let (filtered, offset, _) = draw(&mut term, vec![]);
+        assert_eq!(offset, Some(egui::Vec2::ZERO));
+        assert!(visible_text(&filtered, "keep A").is_some());
+        assert!(visible_text(&filtered, "keep B").is_some());
+
+        term.filters.set_test_inclusion("");
+        let long_record = "W".repeat(200);
+        add_records(&mut term, format!("{long_record}\n").repeat(30));
+        scroll(&mut term, egui::vec2(0., -4000.));
+        draw(&mut term, vec![]);
+        let (_, offset, clear) = scroll(&mut term, egui::vec2(-500., 0.));
+        let offset = offset.unwrap();
+        assert!(offset.x > 100. && offset.y > 500.);
+        for pressed in [true, false] {
+            draw(
+                &mut term,
+                vec![
+                    egui::Event::PointerMoved(clear),
+                    egui::Event::PointerButton {
+                        pos: clear,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert!(
+            matches!(notices.try_recv(), Ok(AppEvent::ToastRequest { text, .. }) if text == "已清空收发记录")
+        );
+        add_records(&mut term, "first after clear\n".to_owned());
+        let (first, offset, _) = draw(&mut term, vec![]);
+        assert_eq!(offset, Some(egui::Vec2::ZERO));
+        assert!(visible_text(&first, "first after clear").is_some());
+        assert!(!term.is_auto_scroll);
     }
 
     #[test]
@@ -1829,7 +2893,7 @@ mod tests {
     }
 
     #[test]
-    fn sent_bytes_are_counted_only_after_confirmation() {
+    fn accepted_bytes_count_before_the_editor_send_is_confirmed_drained() {
         let (tx, _rx) = flume::bounded(1);
         let (commands, receiver) = flume::bounded(1);
         let (events, queue) = events();
@@ -1843,9 +2907,11 @@ mod tests {
             ..Terminal::default()
         };
         term.send_data(&tx);
+        assert_eq!(term.tx_text, "01 FE");
         let Ok(BackgroundCommand::Send {
             bytes,
-            editor: Some(_),
+            source: SendSource::Editor,
+            ..
         }) = receiver.try_recv()
         else {
             panic!("未发送数据")
@@ -1860,9 +2926,28 @@ mod tests {
         assert!(term.send_pending());
         assert_eq!((term.tx_bytes, term.rx_bytes), (4, 2));
         assert_eq!(term.rx_buffer.len(), 2);
-        assert!(events.control(BackgroundEvent::EditorDrained));
+        term.send_data(&tx);
+        assert!(receiver.is_empty());
+        assert!(events.control(BackgroundEvent::SendDrained(SendSource::Editor)));
         term.handle_background_events(&tx);
         assert!(!term.send_pending());
+        assert_eq!(term.tx_text, "01 FE");
+        assert_eq!(term.tx_display_mode, DisplayMode::Hex);
+        assert!(term.add_crlf);
+        term.send_data(&tx);
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(BackgroundCommand::Send { bytes, source: SendSource::Editor, .. })
+                if bytes == [1, 254, 13, 10]
+        ));
+        term.tx_text = "下一条".to_owned();
+        term.tx_display_mode = DisplayMode::Ascii;
+        term.add_crlf = false;
+        assert!(events.control(BackgroundEvent::SendDrained(SendSource::Editor)));
+        term.handle_background_events(&tx);
+        assert_eq!(term.tx_text, "下一条");
+        assert_eq!(term.tx_display_mode, DisplayMode::Ascii);
+        assert!(!term.add_crlf);
     }
 
     #[test]
@@ -1938,7 +3023,8 @@ mod tests {
         ));
         assert!(matches!(
             toasts.try_recv(),
-            Ok(AppEvent::ToastRequest { text, is_error: false }) if text == "串口已关闭"
+            Ok(AppEvent::ToastRequest { text, is_error: true })
+                if text == format!("有 {} 条常用命令尚未写入驱动", serial::COMMAND_QUEUE_CAPACITY)
         ));
     }
 
@@ -1963,7 +3049,6 @@ mod tests {
         terminal.tx_text = String::from("new draft");
         terminal.tx_display_mode = DisplayMode::Ascii;
         terminal.add_crlf = false;
-        terminal.note_draft_edit();
         assert!(events.control(BackgroundEvent::Closed(Some(String::from("写入错误")))));
         terminal.handle_background_events(&app_tx);
 
@@ -1981,7 +3066,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_editor_send_restores_the_untouched_editor() {
+    fn failed_editor_send_keeps_an_identical_draft_without_a_recovery_copy() {
         let (app_tx, _) = flume::unbounded();
         let (commands, command_rx) = flume::unbounded();
         let (events, event_rx) = events();
@@ -1995,7 +3080,9 @@ mod tests {
         };
 
         terminal.send_data(&app_tx);
-        assert!(terminal.tx_text.is_empty());
+        assert_eq!(terminal.tx_text, "01 FE");
+        terminal.tx_text.clear();
+        terminal.tx_text.push_str("01 FE");
         assert_eq!(command_rx.len(), 1);
         assert!(events.control(BackgroundEvent::Closed(Some(String::from("写入错误")))));
         terminal.handle_background_events(&app_tx);
@@ -2084,5 +3171,154 @@ mod tests {
             Terminal::decode_payload("01 FE", DisplayMode::Hex, true).unwrap(),
             [0x01, 0xFE, 13, 10]
         );
+    }
+
+    #[test]
+    fn ime_preedit_does_not_send_and_commit_or_focus_loss_allows_sending() {
+        for (via_mouse, cancel) in [(false, false), (true, false), (false, true)] {
+            let ctx = egui::Context::default();
+            crate::setup_custom_fonts(&ctx);
+            let theme = ThemeConfig::default();
+            let (app_tx, _) = flume::unbounded();
+            let (commands, queued) = flume::bounded(1);
+            let mut terminal = Terminal {
+                connection: ConnectionState::Open,
+                tx_text: "x".into(),
+                bg_tx: commands,
+                ..Terminal::default()
+            };
+            let draw = |terminal: &mut Terminal, events| {
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(480., 120.),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        controls::apply_theme(ui, &theme);
+                        terminal.send(ui, &theme, &app_tx);
+                    },
+                );
+                output.textures_delta.clear();
+                output
+            };
+            let point = |output: &egui::FullOutput, label: &str| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|item| match &item.shape {
+                        egui::Shape::Text(text) if text.galley.job.text == label => {
+                            Some(text.visual_bounding_rect().center())
+                        }
+                        _ => None,
+                    })
+                    .unwrap()
+            };
+            let click = |terminal: &mut Terminal, pos| {
+                for pressed in [true, false] {
+                    draw(
+                        terminal,
+                        vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                    );
+                }
+            };
+            draw(&mut terminal, vec![]);
+            let frame = draw(&mut terminal, vec![]);
+            click(&mut terminal, point(&frame, "x"));
+            let preedit = || {
+                egui::Event::Ime(egui::ImeEvent::Preedit {
+                    text: "nihao".into(),
+                    active_range_chars: Some(0..5),
+                })
+            };
+            let enter = |pressed| egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::CTRL,
+            };
+            let commit = || egui::Event::Ime(egui::ImeEvent::Commit("你好".into()));
+            let cancel_input = || {
+                egui::Event::Ime(egui::ImeEvent::Preedit {
+                    text: String::new(),
+                    active_range_chars: None,
+                })
+            };
+            let frame = draw(&mut terminal, vec![preedit()]);
+            assert!(
+                terminal.tx_text.contains("nihao"),
+                "TextEdit did not enter preedit"
+            );
+            if via_mouse {
+                click(&mut terminal, point(&frame, "发送"));
+                assert!(queued.is_empty());
+                assert_eq!(terminal.tx_text, "x");
+                let frame = draw(&mut terminal, vec![]);
+                click(&mut terminal, point(&frame, "x"));
+                let frame = draw(&mut terminal, vec![preedit(), commit()]);
+                click(&mut terminal, point(&frame, "发送"));
+            } else {
+                draw(&mut terminal, vec![enter(true)]);
+                assert!(queued.is_empty());
+                draw(&mut terminal, vec![enter(false)]);
+                let finish = if cancel { cancel_input() } else { commit() };
+                draw(&mut terminal, vec![finish, enter(true)]);
+            }
+            let Ok(BackgroundCommand::Send {
+                bytes,
+                source: SendSource::Editor,
+                ..
+            }) = queued.try_recv()
+            else {
+                panic!("committed text was not queued via mouse={via_mouse}");
+            };
+            let sent = std::str::from_utf8(&bytes).unwrap();
+            if cancel {
+                assert_eq!(sent, "x");
+            } else {
+                assert!(sent.contains("你好"));
+                assert!(!sent.contains("nihao"));
+            }
+        }
+    }
+
+    #[test]
+    fn manual_refresh_does_not_replace_a_missing_selection() {
+        let ctx = egui::Context::default();
+        let (app_tx, _) = flume::unbounded();
+        let mut terminal = Terminal {
+            selected_port: "COM13".into(),
+            notify_port_scan: true,
+            ..Terminal::default()
+        };
+        for _ in 0..2 {
+            let (reply, scan) = flume::bounded(1);
+            reply
+                .send(Ok(vec!["COM42".into(), "COM43".into()]))
+                .unwrap();
+            terminal.port_scan = Some(scan);
+            terminal.poll_ports(&ctx, &app_tx);
+            assert!(terminal.selected_port.is_empty());
+            assert_eq!(terminal.available_ports.len(), 2);
+        }
+
+        let (reply, scan) = flume::bounded(1);
+        reply.send(Ok(vec!["COM42".into()])).unwrap();
+        terminal.port_scan = Some(scan);
+        terminal.notify_port_scan = false;
+        terminal.poll_ports(&ctx, &app_tx);
+        assert_eq!(terminal.selected_port, "COM42");
     }
 }

@@ -1,5 +1,21 @@
 use std::collections::VecDeque;
 
+pub(crate) fn incomplete_utf8_suffix(bytes: &[u8]) -> usize {
+    let start = bytes.len().saturating_sub(3);
+    for offset in (start..bytes.len()).rev() {
+        let first = bytes[offset];
+        if first & 0xc0 != 0x80 {
+            if first >= 0xc2
+                && std::str::from_utf8(&bytes[offset..]).is_err_and(|err| err.error_len().is_none())
+            {
+                return bytes.len() - offset;
+            }
+            break;
+        }
+    }
+    0
+}
+
 /// 高性能的泛型环形缓冲区，用于防止 OOM
 /// 支持 O(1) 复杂度的头尾写入和淘汰
 #[allow(dead_code)]

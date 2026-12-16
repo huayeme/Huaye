@@ -113,6 +113,18 @@ fn read_existing(path: &Path) -> Result<Option<Vec<u8>>, String> {
 }
 
 #[cfg(test)]
+pub(crate) fn round_trip_command_fixture(entries: Vec<StoredCommand>) -> CommandStore {
+    let path = tests::command_test_path("serial-send");
+    let mut store = CommandStore::load(path.clone()).unwrap();
+    store.save(entries).unwrap();
+    let loaded = CommandStore::load(path.clone()).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::remove_file(path.with_extension("json.lock")).unwrap();
+    std::fs::remove_dir(path.parent().unwrap()).unwrap();
+    loaded
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
@@ -167,7 +179,7 @@ mod tests {
         fs::remove_dir(path.parent().unwrap()).unwrap();
     }
 
-    fn command_test_path(test: &str) -> PathBuf {
+    pub(super) fn command_test_path(test: &str) -> PathBuf {
         let directory = crate::core::program_directory()
             .unwrap()
             .join("test-data")

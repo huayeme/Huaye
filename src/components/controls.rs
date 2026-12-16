@@ -104,6 +104,18 @@ pub fn scroll_area(area: ScrollArea) -> ScrollArea {
         .content_margin(egui::Margin::symmetric(SCROLL_INSET, 3))
 }
 
+pub fn barless_scroll_area(area: ScrollArea) -> ScrollArea {
+    scroll_area(area)
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .animated(false)
+}
+
+pub fn reveal_on_focus(response: &Response) {
+    if response.gained_focus() {
+        response.scroll_to_me(None);
+    }
+}
+
 pub fn scroll_style() -> egui::style::ScrollStyle {
     egui::style::ScrollStyle {
         bar_width: 5.,
@@ -225,6 +237,29 @@ pub fn filled_button(label: impl Into<String>, fill: Color32) -> egui::Button<'s
 }
 
 pub const TOOL_SIZE: f32 = 27.;
+
+/// Restrict sensitive buttons to an intentional activation without consuming input.
+pub fn button_activated(response: &Response) -> bool {
+    if !response.clicked() {
+        return false;
+    }
+    response.clicked_by(egui::PointerButton::Primary)
+        || response.ctx.input(|input| {
+            input.has_accesskit_action_request(response.id, egui::accesskit::Action::Click)
+                || input.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        egui::Event::Key {
+                            key: egui::Key::Enter | egui::Key::Space,
+                            pressed: true,
+                            repeat: false,
+                            modifiers,
+                            ..
+                        } if modifiers.is_none()
+                    )
+                })
+        })
+}
 
 pub fn tool(
     ui: &mut Ui,
@@ -503,6 +538,7 @@ pub fn switch(ui: &mut Ui, t: &ThemeConfig, width: f32, label: &str, value: &mut
         Sense::click(),
     );
     let response = switch_response(ui, t, r, response, label, value);
+    reveal_on_focus(&response);
     let elided = galley.elided;
     paint_centered_text(ui.painter(), r.left_center(), Align::Min, galley, muted(t));
     if elided {

@@ -82,11 +82,12 @@ impl Matcher {
                 } else {
                     raw
                 };
-                literal_ranges(finder, bytes, start.min(bytes.len())..bytes.len(), limit)
+                let first = start.saturating_sub(finder.needle().len() - 1);
+                literal_ranges(finder, bytes, first..bytes.len(), limit)
             }
             Self::Regex(regex) => regex
                 .find_iter(line_payload(raw))
-                .skip_while(|found| found.start() < start)
+                .skip_while(|found| found.end() <= start && found.start() < start)
                 .take(limit)
                 .map(|found| found.start()..found.end())
                 .collect(),
@@ -281,6 +282,21 @@ impl TerminalFilters {
         };
         self.selected = None;
         self.first_hit_pending = true;
+        self.invalidate_patterns();
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_test_inclusion(&mut self, value: &str) {
+        self.rules = vec![Rule {
+            id: 1,
+            exclude: false,
+            pattern: Pattern {
+                value: value.into(),
+                kind: MatchKind::Text,
+                matcher: MatchKind::Text.compile(value).unwrap(),
+                error: None,
+            },
+        }];
         self.invalidate_patterns();
     }
 
@@ -542,9 +558,18 @@ impl TerminalFilters {
                 continue;
             }
             let bounds = line.locate_bytes();
-            let first = matches
-                .search
-                .partition_point(|bytes| bytes.start < bounds.start);
+            let first = if matches
+                .search_window
+                .is_some_and(|(start, _)| start == bounds.start)
+            {
+                // A match may start in an evicted fragment and continue into the
+                // first surviving row. Its jump belongs to that row.
+                0
+            } else {
+                matches
+                    .search
+                    .partition_point(|bytes| bytes.start < bounds.start)
+            };
             for bytes in matches.search[first..]
                 .iter()
                 .take_while(|bytes| bytes.start < bounds.end)
@@ -1044,8 +1069,9 @@ mod tests {
         for (kind, pattern) in [(MatchKind::Text, "aa"), (MatchKind::Hex, "61 61")] {
             let matcher = kind.compile(pattern).unwrap().unwrap();
             assert_eq!(matcher.search_ranges(b"aaa\r\n", 0, 8), [0..2, 1..3]);
+            assert_eq!(matcher.search_ranges(b"aaa\r\n", 1, 8), [0..2, 1..3]);
             assert_eq!(
-                matcher.search_ranges(b"aaa\r\n", 1, 8).as_slice(),
+                matcher.search_ranges(b"aaa\r\n", 2, 8).as_slice(),
                 std::slice::from_ref(&(1..3))
             );
             assert_eq!(
@@ -1168,8 +1194,10 @@ mod tests {
         let lines = log_lines(&packets, DisplayMode::Ascii, false);
         filters.refresh(&lines);
         assert_eq!(filters.hits.len(), 1);
-        assert_eq!(filters.hits[0].jump.row, 2);
-        assert_eq!(lines[2].text.as_str(), "温度");
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text.as_str(), ">>> ping");
+        assert_eq!(filters.hits[0].jump.row, 1);
+        assert_eq!(lines[1].text.as_str(), "温度");
         let hex = log_lines(&packets, DisplayMode::Hex, false);
         filters.invalidate();
         filters.refresh(&hex);
@@ -1198,6 +1226,42 @@ mod tests {
             assert!(lines[1]
                 .display_range(filters.hits[0].jump.bytes.clone())
                 .is_some());
+        }
+    }
+
+    #[test]
+    fn search_keeps_only_matches_intersecting_the_surviving_rows() {
+        let line = format!("needle{}needle\n", "a".repeat(1016));
+        let packets = [Packet::data(chrono::Local::now(), line.into_bytes(), false)];
+        for mode in [DisplayMode::Ascii, DisplayMode::Hex] {
+            let lines = log_lines(&packets, mode, false);
+            for (kind, value) in [
+                (MatchKind::Text, "needle"),
+                (MatchKind::Regex, "needle"),
+                (MatchKind::Hex, "6e 65 65 64 6c 65"),
+            ] {
+                let mut filters = TerminalFilters {
+                    search: pattern(kind, value),
+                    dirty: true,
+                    ..Default::default()
+                };
+                filters.set_test_inclusion("needle");
+                filters.refresh(&lines);
+                assert_eq!(filters.hits.len(), 2);
+                filters.invalidate();
+                filters.refresh(&lines[1..]);
+                assert_eq!(filters.hits.len(), 1);
+                assert_eq!(filters.hits[0].jump.row, 0);
+                let bytes = filters.hits[0].jump.bytes.clone();
+                assert_eq!(bytes, 1022..1028);
+                let visible = lines[1].display_range(bytes).unwrap();
+                let expected = if mode == DisplayMode::Ascii {
+                    "edle"
+                } else {
+                    "65 64 6C 65"
+                };
+                assert_eq!(&lines[1].text[visible], expected);
+            }
         }
     }
 

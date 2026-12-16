@@ -1185,7 +1185,7 @@ impl eframe::App for MyApp {
             self.handle_event(event, 0.0);
         }
 
-        self.terminal.on_exit();
+        self.terminal.on_exit(&self.event_tx);
         let saver = std::mem::take(&mut self.config_saver);
         let config = config_snapshot(&self.state);
         let file = self.config_file.take();

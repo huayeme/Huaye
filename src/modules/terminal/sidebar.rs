@@ -220,6 +220,7 @@ impl Terminal {
                                         t,
                                         self.is_open(),
                                         self.timer.has_capacity(),
+                                        self.add_crlf,
                                         tx,
                                     )
                                 }

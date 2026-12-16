@@ -40,6 +40,7 @@ enum Outcome {
     Completed,
     Stopped,
     Disconnected,
+    DisconnectedBeforeStart,
 }
 
 #[derive(Default)]
@@ -77,6 +78,7 @@ impl Status {
                     Outcome::Completed => "已完成",
                     Outcome::Stopped => "已停止",
                     Outcome::Disconnected => "串口已断开",
+                    Outcome::DisconnectedBeforeStart => "断开前未启动",
                 },
                 *sent,
             ),
@@ -200,7 +202,11 @@ impl TimerPanel {
         for task in &mut self.tasks {
             if let Some(progress) = task.status.progress() {
                 task.status = Status::Finished {
-                    outcome: Outcome::Disconnected,
+                    outcome: if progress.is_running() {
+                        Outcome::Disconnected
+                    } else {
+                        Outcome::DisconnectedBeforeStart
+                    },
                     sent: progress.sent(),
                 };
             }
@@ -227,7 +233,8 @@ impl TimerPanel {
 
 impl Terminal {
     fn start_timed_task(&mut self, id: TimedId, tx: &Sender<AppEvent>) -> bool {
-        if !self.is_open() {
+        if let Some(reason) = self.send_unavailable() {
+            Self::error(tx, reason);
             return false;
         }
         let Some(task) = self.timer.get_mut(id).filter(|task| task.can_start()) else {
@@ -280,13 +287,12 @@ impl Terminal {
             .fill(t.btn_close_bg.gamma_multiply(0.13))
             .wrap_mode(egui::TextWrapMode::Extend)
             .corner_radius(t.control_radius(rect.size()));
-        if ui
+        let stop = ui
             .add_enabled_ui(self.timer.can_stop(), |ui| ui.put(rect, button))
             .inner
             .on_hover_text(format!("{count} 个定时任务。停止后，已开始的一条会发完。"))
-            .on_disabled_hover_text(format!("正在停止 {count} 个定时任务"))
-            .clicked()
-        {
+            .on_disabled_hover_text(format!("正在停止 {count} 个定时任务"));
+        if controls::button_activated(&stop) {
             self.timer.stop_all();
         }
     }
@@ -306,28 +312,26 @@ impl Terminal {
             return;
         }
         let can_start = self.is_open() && self.timer.tasks.iter().any(Task::can_start);
-        if ui
+        let start = ui
             .add_enabled(can_start, egui::Button::new("启动可用"))
             .on_hover_text("启动所有已填写有效内容且当前未运行的任务")
             .on_disabled_hover_text(if self.is_open() {
                 "没有可启动的任务"
             } else {
                 "请先打开串口"
-            })
-            .clicked()
-        {
+            });
+        if controls::button_activated(&start) {
             self.start_available_tasks(tx);
         }
         ui.add_space(2.);
     }
 
     pub(super) fn stop_all_in_sidebar(&self, ui: &mut Ui) {
-        if ui
+        let stop = ui
             .add_enabled(self.timer.can_stop(), egui::Button::new("全停").small())
             .on_hover_text("停止全部定时任务，已开始的一条会发完")
-            .on_disabled_hover_text("正在停止全部定时任务")
-            .clicked()
-        {
+            .on_disabled_hover_text("正在停止全部定时任务");
+        if controls::button_activated(&stop) {
             self.timer.stop_all();
         }
     }
@@ -445,9 +449,9 @@ fn task_card(ui: &mut Ui, t: &ThemeConfig, task: &Task, connected: bool) -> Opti
         .map(|c| if c.is_whitespace() { ' ' } else { c })
         .collect::<String>();
     let progress = if config.count == 0 {
-        format!("已发 {sent} 次 · 持续")
+        format!("已排空 {sent} 次 · 持续")
     } else {
-        format!("已发 {sent}/{} 次", config.count)
+        format!("已排空 {sent}/{} 次", config.count)
     };
     egui::Frame::NONE
         .fill(t.widget_bg_color)
@@ -488,7 +492,8 @@ fn task_card(ui: &mut Ui, t: &ThemeConfig, task: &Task, connected: bool) -> Opti
                         config.interval_ms
                     ),
                 ));
-                ui.label(controls::secondary(t, progress));
+                ui.label(controls::secondary(t, progress))
+                    .on_hover_text("计数依据是驱动输出队列排空，设备接收情况以设备应答为准");
             });
             if config.count != 0 && !matches!(task.status, Status::Idle) {
                 ui.add(
@@ -499,11 +504,10 @@ fn task_card(ui: &mut Ui, t: &ThemeConfig, task: &Task, connected: bool) -> Opti
             }
             ui.horizontal(|ui| {
                 if let Some(progress) = active {
-                    if ui
+                    let stop = ui
                         .add_enabled(task.status.can_stop(), egui::Button::new("停止").small())
-                        .on_hover_text("已开始的一条会发完")
-                        .clicked()
-                    {
+                        .on_hover_text("已开始的一条会发完");
+                    if controls::button_activated(&stop) {
                         progress.stop();
                     }
                 } else {
@@ -512,11 +516,10 @@ fn task_card(ui: &mut Ui, t: &ThemeConfig, task: &Task, connected: bool) -> Opti
                     } else {
                         Some("请先打开串口")
                     };
-                    if ui
+                    let start = ui
                         .add_enabled(reason.is_none(), egui::Button::new("启动").small())
-                        .on_disabled_hover_text(reason.unwrap_or(""))
-                        .clicked()
-                    {
+                        .on_disabled_hover_text(reason.unwrap_or(""));
+                    if controls::button_activated(&start) {
                         action = Some(TaskAction::Start);
                     }
                 }
@@ -794,7 +797,7 @@ mod tests {
         term.handle_background_events(&tx);
         assert_eq!(term.connection, ConnectionState::Closed);
         let task = term.timer.get_mut(second).unwrap();
-        assert_eq!(task.status.summary(), ("串口已断开", 0));
+        assert_eq!(task.status.summary(), ("断开前未启动", 0));
         assert_eq!(task.config.content, "d2 FF");
         assert_eq!(task.config.format, DisplayMode::Hex);
         assert!(task.config.crlf);

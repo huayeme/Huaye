@@ -14,11 +14,19 @@ use std::time::{Duration, Instant};
 pub(super) const COMMAND_QUEUE_CAPACITY: usize = 100;
 pub(super) const DISPLAY_QUEUE_CAPACITY: usize = 100;
 pub(super) type TimedId = u64;
+const OUTPUT_STALL_TIMEOUT: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SendSource {
+    Editor,
+    Command,
+}
 
 pub(super) enum BackgroundCommand {
     Send {
         bytes: Vec<u8>,
-        editor: Option<Arc<AtomicUsize>>,
+        source: SendSource,
+        accepted: Arc<AtomicUsize>,
     },
     StartTimed(TimedSend),
 }
@@ -36,7 +44,7 @@ pub(super) enum BackgroundEvent {
         rx_bytes: u64,
         tx_bytes: u64,
     },
-    EditorDrained,
+    SendDrained(SendSource),
     TimedFinished {
         id: TimedId,
         run: Arc<TimedProgress>,
@@ -188,13 +196,12 @@ impl EventSender {
     }
 
     pub(super) fn control(&self, event: BackgroundEvent) -> bool {
-        // The UI consumes each editor or task completion before starting it again.
-        // Control events stay ordered with data and use no display slot.
+        // Completion events stay ordered with data and use no display slot.
         debug_assert!(matches!(
             event,
             BackgroundEvent::Opened(_)
                 | BackgroundEvent::Closed(_)
-                | BackgroundEvent::EditorDrained
+                | BackgroundEvent::SendDrained(_)
                 | BackgroundEvent::TimedFinished { .. }
         ));
         self.update(|queue| queue.events.push_back(event))
@@ -388,32 +395,44 @@ impl SerialIo for Box<dyn serialport::SerialPort> {
 struct PendingWrite {
     bytes: Arc<Vec<u8>>,
     offset: usize,
-    drain: Option<DrainTarget>,
-    editor_bytes: Option<Arc<AtomicUsize>>,
+    drain: DrainTarget,
+    accepted: Option<Arc<AtomicUsize>>,
     progress: Instant,
 }
 
 impl PendingWrite {
-    fn new(bytes: Arc<Vec<u8>>, drain: Option<DrainTarget>) -> Self {
+    fn new(bytes: Arc<Vec<u8>>, drain: DrainTarget) -> Self {
         Self {
             bytes,
             offset: 0,
             drain,
-            editor_bytes: None,
+            accepted: None,
             progress: Instant::now(),
+        }
+    }
+
+    fn failure(&self, reason: &str) -> String {
+        if matches!(self.drain, DrainTarget::Timed(_)) {
+            format!(
+                "{reason}（本轮定时发送驱动已接受 {}/{} 字节）",
+                self.offset,
+                self.bytes.len()
+            )
+        } else {
+            reason.to_owned()
         }
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DrainTarget {
-    Editor,
+    Send(SendSource),
     Timed(TimedId),
 }
 
 fn write_drained(target: DrainTarget, tasks: &mut [TimedSend], events: &EventSender) -> bool {
     match target {
-        DrainTarget::Editor => events.control(BackgroundEvent::EditorDrained),
+        DrainTarget::Send(source) => events.control(BackgroundEvent::SendDrained(source)),
         DrainTarget::Timed(id) => {
             if let Some(task) = tasks.iter_mut().find(|task| task.id == id) {
                 task.drained(Instant::now());
@@ -421,6 +440,13 @@ fn write_drained(target: DrainTarget, tasks: &mut [TimedSend], events: &EventSen
             }
             true
         }
+    }
+}
+
+fn close_failure(error: String, cancellation: Option<String>) -> String {
+    match cancellation {
+        Some(cancelled) => format!("{error}\n{cancelled}"),
+        None => error,
     }
 }
 
@@ -482,12 +508,12 @@ fn communicate(
     capture: &mut Option<CaptureSession>,
     close_requested: &AtomicBool,
     write_chunk: usize,
+    output_stall_timeout: Duration,
 ) -> Option<String> {
     const POLL_INTERVAL: Duration = Duration::from_millis(2);
     const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(6);
     const IDLE_AFTER: Duration = Duration::from_millis(500);
     const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
-    const OUTPUT_STALL_TIMEOUT: Duration = Duration::from_secs(1);
 
     let output_window = (write_chunk * 2) as u32;
     let mut buffer = [0; 1024];
@@ -508,28 +534,32 @@ fn communicate(
         if closing.is_none()
             && (close_requested.load(Ordering::Relaxed) || commands.is_disconnected())
         {
-            let interrupted = pending
+            cancellation = pending
                 .take()
-                .map(|write| format!("当前发送已接受 {}/{} 字节", write.offset, write.bytes.len()));
-            let queued = commands.len();
-            cancellation = match (interrupted, queued) {
-                (None, 0) => None,
-                (None, _) => Some(format!("已取消队列中尚未执行的 {queued} 项操作")),
-                (Some(interrupted), 0) => Some(format!("发送已取消，{interrupted}")),
-                (Some(interrupted), _) => Some(format!(
-                    "发送已取消，{interrupted}，队列中还有 {queued} 项操作未执行"
-                )),
-            };
+                .filter(|write| matches!(write.drain, DrainTarget::Timed(_)))
+                .map(|write| write.failure("本轮发送已取消"));
             closing = Some(Instant::now());
             closing_rx = match port.input_ready() {
                 Ok(bytes) => bytes,
-                Err(error) => return Some(format!("关闭串口时无法查询接收队列: {error}")),
+                Err(error) => {
+                    return Some(close_failure(
+                        format!("关闭串口时无法查询接收队列: {error}"),
+                        cancellation,
+                    ));
+                }
             };
         }
 
         let read = match read_available(port, &mut buffer, events, capture) {
             Ok(read) => read,
-            Err(error) => return Some(format!("读取错误: {error}")),
+            Err(error) => {
+                let error = format!("读取错误: {error}");
+                let error = match &pending {
+                    Some(write) => write.failure(&error),
+                    None => error,
+                };
+                return Some(close_failure(error, cancellation));
+            }
         };
         if read != 0 {
             last_io = Instant::now();
@@ -551,13 +581,15 @@ fn communicate(
                     if closing.elapsed() >= CLOSE_DRAIN_TIMEOUT {
                         let remaining =
                             format!("串口关闭超时，待接收 {closing_rx} 字节，待发送 {queued} 字节");
-                        return Some(match cancellation {
-                            Some(cancelled) => format!("{cancelled}，{remaining}"),
-                            None => remaining,
-                        });
+                        return Some(close_failure(remaining, cancellation));
                     }
                 }
-                Err(error) => return Some(format!("关闭串口时无法确认输出队列: {error}")),
+                Err(error) => {
+                    return Some(close_failure(
+                        format!("关闭串口时无法确认输出队列: {error}"),
+                        cancellation,
+                    ));
+                }
             }
             if read == 0 {
                 std::thread::sleep(POLL_INTERVAL);
@@ -567,7 +599,7 @@ fn communicate(
 
         let in_flight = awaiting_drain
             .map(|(target, _)| target)
-            .or_else(|| pending.as_ref().and_then(|write| write.drain));
+            .or_else(|| pending.as_ref().map(|write| write.drain));
         finish_timed(&mut timed, in_flight, events);
 
         if let Some((target, accepted_at)) = awaiting_drain {
@@ -579,7 +611,7 @@ fn communicate(
                     awaiting_drain = None;
                     finish_timed(&mut timed, None, events);
                 }
-                Ok(queued) if accepted_at.elapsed() >= OUTPUT_STALL_TIMEOUT => {
+                Ok(queued) if accepted_at.elapsed() >= output_stall_timeout => {
                     return Some(format!("发送超时，串口还有 {queued} 字节未排空"));
                 }
                 Ok(_) => {
@@ -598,12 +630,14 @@ fn communicate(
             // the FIFO command queue. Nothing adds repeated writes to that queue.
             if prefer_manual || due_task(&timed, now).is_none() {
                 match commands.try_recv() {
-                    Ok(BackgroundCommand::Send { bytes, editor }) => {
-                        let mut write = PendingWrite::new(
-                            Arc::new(bytes),
-                            editor.as_ref().map(|_| DrainTarget::Editor),
-                        );
-                        write.editor_bytes = editor;
+                    Ok(BackgroundCommand::Send {
+                        bytes,
+                        source,
+                        accepted,
+                    }) => {
+                        let mut write =
+                            PendingWrite::new(Arc::new(bytes), DrainTarget::Send(source));
+                        write.accepted = Some(accepted);
                         pending = Some(write);
                         prefer_manual = false;
                     }
@@ -627,7 +661,7 @@ fn communicate(
                 if let Some(task) = due_task(&timed, now) {
                     pending = Some(PendingWrite::new(
                         Arc::clone(&task.bytes),
-                        Some(DrainTarget::Timed(task.id)),
+                        DrainTarget::Timed(task.id),
                     ));
                     prefer_manual = true;
                 }
@@ -636,9 +670,11 @@ fn communicate(
         if let Some(write) = pending.as_mut() {
             let queued = match port.output_queued() {
                 Ok(queued) => queued,
-                Err(error) => return Some(format!("无法查询串口输出队列: {error}")),
+                Err(error) => {
+                    return Some(write.failure(&format!("无法查询串口输出队列: {error}")));
+                }
             };
-            if let Some(DrainTarget::Timed(id)) = write.drain {
+            if let DrainTarget::Timed(id) = write.drain {
                 if write.offset == 0
                     && timed
                         .iter()
@@ -652,52 +688,42 @@ fn communicate(
                 let size = write_chunk.min((output_window - queued) as usize);
                 let end = (write.offset + size).min(write.bytes.len());
                 let bytes = &write.bytes[write.offset..end];
-                let count = match port.write(bytes) {
-                    Ok(0) => Err(io::ErrorKind::WriteZero.into()),
-                    Ok(count) => Ok(count),
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(error) => Err(error),
-                };
-                let count = match count {
-                    Ok(count) => count,
-                    Err(error) => {
-                        return Some(format!(
-                            "写入错误（串口已接受 {}/{} 字节）: {error}",
-                            write.offset,
-                            write.bytes.len()
-                        ));
+                match port.write(bytes) {
+                    Ok(0) => {
+                        let error = io::Error::from(io::ErrorKind::WriteZero);
+                        return Some(write.failure(&format!("写入错误: {error}")));
                     }
-                };
-                let bytes = &bytes[..count];
-                write.offset += count;
-                if let Some(accepted) = &write.editor_bytes {
-                    accepted.store(write.offset, Ordering::Relaxed);
+                    Ok(count) => {
+                        let bytes = &bytes[..count];
+                        write.offset += count;
+                        if let Some(accepted) = &write.accepted {
+                            accepted.store(write.offset, Ordering::Relaxed);
+                        }
+                        write.progress = Instant::now();
+                        last_io = write.progress;
+                        let finished = write.offset == write.bytes.len();
+                        if !record_transfer(
+                            events,
+                            capture,
+                            CaptureDirection::Tx,
+                            bytes,
+                            Some((transfer, finished)),
+                        ) {
+                            return None;
+                        }
+                        if finished {
+                            awaiting_drain = Some((write.drain, write.progress));
+                            pending = None;
+                            transfer = NEXT_TRANSFER.fetch_add(1, Ordering::Relaxed);
+                        }
+                        continue;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) => return Some(write.failure(&format!("写入错误: {error}"))),
                 }
-                write.progress = Instant::now();
-                last_io = write.progress;
-                let finished = write.offset == write.bytes.len();
-                if !record_transfer(
-                    events,
-                    capture,
-                    CaptureDirection::Tx,
-                    bytes,
-                    Some((transfer, finished)),
-                ) {
-                    return None;
-                }
-                if finished {
-                    awaiting_drain = write.drain.map(|target| (target, write.progress));
-                    pending = None;
-                    transfer = NEXT_TRANSFER.fetch_add(1, Ordering::Relaxed);
-                }
-                continue;
             }
-            if write.progress.elapsed() >= OUTPUT_STALL_TIMEOUT {
-                return Some(format!(
-                    "发送超时（串口已接受 {}/{} 字节）",
-                    write.offset,
-                    write.bytes.len()
-                ));
+            if write.progress.elapsed() >= output_stall_timeout {
+                return Some(write.failure("发送超时，驱动未继续接受数据"));
             }
         }
         if read == 0 {
@@ -738,6 +764,7 @@ fn serve_port(
                     &mut capture,
                     close_requested,
                     write_chunk,
+                    OUTPUT_STALL_TIMEOUT,
                 )
             } else {
                 None
@@ -757,6 +784,177 @@ fn serve_port(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_command_buttons_write_exact_bytes_and_report_device_reply_separately() {
+        use crate::components::{controls, three_panel::ThreePanelLayout};
+        use crate::core::commands::{round_trip_command_fixture, StoredCommand};
+        use crate::core::config::DisplayMode;
+        use crate::core::state::GlobalState;
+        use crate::modules::command_panel::CommandPanel;
+        use crate::modules::terminal::{ConnectionState, Terminal, Tool};
+
+        struct Port<'a> {
+            bytes: Vec<u8>,
+            reply: io::Cursor<Vec<u8>>,
+            first_len: usize,
+            total_len: usize,
+            drained: std::cell::Cell<bool>,
+            close: &'a AtomicBool,
+            deadline: Instant,
+        }
+
+        impl Read for Port<'_> {
+            fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+                self.reply.read(bytes)
+            }
+        }
+
+        impl Write for Port<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.bytes.push(bytes[0]);
+                if self.bytes.len() == self.first_len {
+                    self.reply.get_mut().extend_from_slice(b"OK\r\n");
+                }
+                Ok(1)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                unreachable!()
+            }
+        }
+
+        impl SerialIo for Port<'_> {
+            fn input_ready(&self) -> io::Result<usize> {
+                if self.drained.get() {
+                    self.close.store(true, Ordering::Relaxed);
+                }
+                if Instant::now() >= self.deadline {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                Ok(self.reply.get_ref().len() - self.reply.position() as usize)
+            }
+
+            fn output_queued(&self) -> io::Result<u32> {
+                self.drained.set(self.bytes.len() == self.total_len);
+                Ok(0)
+            }
+        }
+
+        let ctx = egui::Context::default();
+        crate::setup_custom_fonts(&ctx);
+        let state = GlobalState::default();
+        let (app_tx, notices) = flume::unbounded();
+        let (commands, queued) = flume::bounded(2);
+        let (events, background) = event_channel(ctx.clone());
+        let saved = round_trip_command_fixture(vec![
+            StoredCommand {
+                name: "文字".to_owned(),
+                content: "温度?\r\n".to_owned(),
+                format: DisplayMode::Ascii,
+            },
+            StoredCommand {
+                name: "二进制".to_owned(),
+                content: "00\tFe  ff".to_owned(),
+                format: DisplayMode::Hex,
+            },
+        ]);
+        let mut terminal = Terminal {
+            connection: ConnectionState::Open,
+            bg_tx: commands,
+            bg_rx: background,
+            commands: CommandPanel::from_test_store(saved),
+            sidebar: Some(Tool::Commands),
+            tx_text: "当前草稿".to_owned(),
+            tx_display_mode: DisplayMode::Hex,
+            ..Terminal::default()
+        };
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000., 640.));
+        let mut layout = ThreePanelLayout::default();
+        let mut draw = |terminal: &mut Terminal, events| {
+            let mut frame = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    controls::apply_theme(ui, &state.theme);
+                    terminal.show_content(ui, &state, &app_tx, &mut layout);
+                },
+            );
+            frame.textures_delta.clear();
+            frame
+        };
+        draw(&mut terminal, vec![]);
+        let frame = draw(&mut terminal, vec![]);
+        let mut buttons: Vec<_> = frame
+            .shapes
+            .iter()
+            .filter_map(|item| match &item.shape {
+                egui::Shape::Text(text) if text.galley.job.text == "发送" => {
+                    let pos = text.visual_bounding_rect().center();
+                    (pos.x > 800. && item.clip_rect.contains(pos)).then_some(pos)
+                }
+                _ => None,
+            })
+            .collect();
+        buttons.sort_by(|a, b| a.y.total_cmp(&b.y));
+        assert_eq!(buttons.len(), 2);
+        for (position, crlf) in buttons.into_iter().zip([false, true]) {
+            terminal.add_crlf = crlf;
+            for pressed in [true, false] {
+                draw(
+                    &mut terminal,
+                    vec![
+                        egui::Event::PointerMoved(position),
+                        egui::Event::PointerButton {
+                            pos: position,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+        }
+        assert_eq!(queued.len(), 2);
+        assert_eq!(terminal.commands.pending_send_count(), 2);
+        assert_eq!(terminal.tx_text, "当前草稿");
+        assert_eq!(terminal.tx_display_mode, DisplayMode::Hex);
+        assert_eq!((terminal.tx_bytes, terminal.rx_bytes), (0, 0));
+
+        let first = "温度?\r\n".as_bytes();
+        let second = [0, 0xfe, 0xff, 13, 10];
+        let close = AtomicBool::new(false);
+        let mut port = Port {
+            bytes: Vec::new(),
+            reply: io::Cursor::new(Vec::new()),
+            first_len: first.len(),
+            total_len: first.len() + second.len(),
+            drained: std::cell::Cell::new(false),
+            close: &close,
+            deadline: Instant::now() + Duration::from_secs(2),
+        };
+        assert_eq!(
+            communicate(
+                &mut port,
+                &queued,
+                &events,
+                &mut None,
+                &close,
+                2,
+                OUTPUT_STALL_TIMEOUT,
+            ),
+            None
+        );
+        assert_eq!(port.bytes, [first, &second].concat());
+        terminal.handle_background_events(&app_tx);
+        assert_eq!(terminal.commands.pending_send_count(), 0);
+        assert_eq!(terminal.tx_bytes, port.bytes.len() as u64);
+        assert_eq!(terminal.rx_bytes, 4);
+        assert!(notices.is_empty());
+    }
 
     #[test]
     fn tasks_keep_separate_deadlines_and_skip_missed_intervals() {
@@ -859,11 +1057,12 @@ mod tests {
                 )))
                 .is_ok());
         }
-        for (bytes, editor) in [(b"M1", false), (b"M2", true)] {
+        for (bytes, source) in [(b"M1", SendSource::Command), (b"M2", SendSource::Editor)] {
             assert!(tx
                 .try_send(BackgroundCommand::Send {
                     bytes: bytes.to_vec(),
-                    editor: editor.then(Arc::default),
+                    source,
+                    accepted: Arc::default(),
                 })
                 .is_ok());
         }
@@ -877,7 +1076,15 @@ mod tests {
         };
         let (events, receiver) = event_channel(egui::Context::default());
         assert_eq!(
-            communicate(&mut port, &rx, &events, &mut None, &close, 4),
+            communicate(
+                &mut port,
+                &rx,
+                &events,
+                &mut None,
+                &close,
+                4,
+                OUTPUT_STALL_TIMEOUT,
+            ),
             None
         );
         assert_eq!(port.writes, b"AAABBBBBBM1BBBM2");
@@ -894,8 +1101,21 @@ mod tests {
         assert_eq!(results, [(1, 1, true), (3, 0, true), (2, 3, false)]);
         assert!(matches!(
             events.back(),
-            Some(BackgroundEvent::EditorDrained)
+            Some(BackgroundEvent::SendDrained(SendSource::Editor))
         ));
+        let mut one_shot_completions = events.iter().filter_map(|event| match event {
+            BackgroundEvent::SendDrained(source) => Some(source),
+            _ => None,
+        });
+        assert!(matches!(
+            one_shot_completions.next(),
+            Some(SendSource::Command)
+        ));
+        assert!(matches!(
+            one_shot_completions.next(),
+            Some(SendSource::Editor)
+        ));
+        assert!(one_shot_completions.next().is_none());
         assert!(!c.is_running());
     }
 
@@ -908,7 +1128,7 @@ mod tests {
             assert!(events.data(CaptureDirection::Rx, now, b"retained", None));
         }
         assert!(events.data(CaptureDirection::Rx, now, b"absent", None));
-        assert!(events.control(BackgroundEvent::EditorDrained));
+        assert!(events.control(BackgroundEvent::SendDrained(SendSource::Editor)));
         for _ in 0..10_000 {
             assert!(events.data(CaptureDirection::Tx, now, b"another gap", None));
         }
@@ -935,7 +1155,7 @@ mod tests {
         ));
         assert!(matches!(
             batch.pop_back(),
-            Some(BackgroundEvent::EditorDrained)
+            Some(BackgroundEvent::SendDrained(SendSource::Editor))
         ));
         assert!(matches!(
             batch.pop_back(),
@@ -984,7 +1204,8 @@ mod tests {
                 &events,
                 &mut None,
                 &AtomicBool::new(true),
-                512
+                512,
+                OUTPUT_STALL_TIMEOUT,
             ),
             None
         );
@@ -1055,7 +1276,8 @@ mod tests {
         commands
             .send(BackgroundCommand::Send {
                 bytes: b"data".to_vec(),
-                editor: Some(Arc::clone(&accepted)),
+                source: SendSource::Editor,
+                accepted: Arc::clone(&accepted),
             })
             .unwrap();
 
@@ -1087,9 +1309,203 @@ mod tests {
         ));
         assert!(matches!(
             events.next(),
-            Some(BackgroundEvent::Closed(Some(error))) if error.contains("2/4")
+            Some(BackgroundEvent::Closed(Some(error))) if error.contains("写入错误")
         ));
         assert!(events.next().is_none());
+    }
+
+    #[test]
+    fn a_stalled_command_keeps_the_next_command_untouched() {
+        struct Port {
+            interrupted: bool,
+            writes: usize,
+        }
+
+        impl Read for Port {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                unreachable!()
+            }
+        }
+
+        impl Write for Port {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.writes += 1;
+                if self.writes > 1 {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                if self.interrupted {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                unreachable!()
+            }
+        }
+
+        impl SerialIo for Port {
+            fn input_ready(&self) -> io::Result<usize> {
+                Ok(0)
+            }
+
+            fn output_queued(&self) -> io::Result<u32> {
+                Ok(u32::from(self.writes != 0 && !self.interrupted))
+            }
+        }
+
+        for (interrupted, expected_progress, error_text) in
+            [(false, 2, "字节未排空"), (true, 0, "驱动未继续接受数据")]
+        {
+            let (tx, commands) = flume::bounded(2);
+            let first = Arc::new(AtomicUsize::new(0));
+            let second = Arc::new(AtomicUsize::new(0));
+            for (bytes, accepted) in [(b"M1", &first), (b"M2", &second)] {
+                tx.try_send(BackgroundCommand::Send {
+                    bytes: bytes.to_vec(),
+                    source: SendSource::Command,
+                    accepted: Arc::clone(accepted),
+                })
+                .unwrap();
+            }
+            let (events, receiver) = event_channel(egui::Context::default());
+            let mut port = Port {
+                interrupted,
+                writes: 0,
+            };
+
+            let error = communicate(
+                &mut port,
+                &commands,
+                &events,
+                &mut None,
+                &AtomicBool::new(false),
+                4,
+                Duration::ZERO,
+            );
+
+            assert!(error.unwrap().contains(error_text));
+            assert_eq!(port.writes, 1);
+            assert_eq!(first.load(Ordering::Relaxed), expected_progress);
+            assert_eq!(second.load(Ordering::Relaxed), 0);
+            assert_eq!(commands.len(), 1);
+            let (events, _) = receiver.take();
+            assert_eq!(events.len(), usize::from(!interrupted));
+            if !interrupted {
+                assert!(matches!(
+                    events.front(),
+                    Some(BackgroundEvent::Data { bytes, .. }) if bytes == b"M1"
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn serial_failures_keep_the_partial_timed_write_in_the_error() {
+        #[derive(Clone, Copy)]
+        enum FailingOperation {
+            InputStatus,
+            Read,
+            OutputStatus,
+        }
+
+        struct Port<'a> {
+            failure: FailingOperation,
+            close_after_write: bool,
+            close: &'a AtomicBool,
+            wrote: bool,
+        }
+
+        impl Read for Port<'_> {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::BrokenPipe.into())
+            }
+        }
+
+        impl Write for Port<'_> {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                assert!(!self.wrote);
+                self.wrote = true;
+                self.close.store(self.close_after_write, Ordering::Relaxed);
+                Ok(1)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                unreachable!()
+            }
+        }
+
+        impl SerialIo for Port<'_> {
+            fn input_ready(&self) -> io::Result<usize> {
+                match (self.wrote, self.failure) {
+                    (true, FailingOperation::InputStatus) => Err(io::ErrorKind::BrokenPipe.into()),
+                    (true, FailingOperation::Read) => Ok(1),
+                    _ => Ok(0),
+                }
+            }
+
+            fn output_queued(&self) -> io::Result<u32> {
+                if self.wrote && matches!(self.failure, FailingOperation::OutputStatus) {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                Ok(0)
+            }
+        }
+
+        for close_after_write in [false, true] {
+            for (failure, error_text) in [
+                (
+                    FailingOperation::InputStatus,
+                    if close_after_write {
+                        "无法查询接收队列"
+                    } else {
+                        "读取错误"
+                    },
+                ),
+                (FailingOperation::Read, "读取错误"),
+                (FailingOperation::OutputStatus, "输出队列"),
+            ] {
+                let (tx, commands) = flume::bounded(1);
+                let progress = Arc::new(TimedProgress::default());
+                tx.try_send(BackgroundCommand::StartTimed(TimedSend::new(
+                    1,
+                    b"ABC".to_vec(),
+                    Duration::ZERO,
+                    1,
+                    Arc::clone(&progress),
+                )))
+                .unwrap();
+                let (events, receiver) = event_channel(egui::Context::default());
+                let close = AtomicBool::new(false);
+                let mut port = Port {
+                    failure,
+                    close_after_write,
+                    close: &close,
+                    wrote: false,
+                };
+
+                let error = communicate(
+                    &mut port,
+                    &commands,
+                    &events,
+                    &mut None,
+                    &close,
+                    4,
+                    OUTPUT_STALL_TIMEOUT,
+                )
+                .unwrap();
+
+                assert!(error.contains(error_text), "{error}");
+                assert!(error.contains("定时发送驱动已接受 1/3 字节"), "{error}");
+                let (events, _) = receiver.take();
+                assert_eq!(events.len(), 1);
+                assert!(matches!(
+                    events.front(),
+                    Some(BackgroundEvent::Data { bytes, .. }) if bytes == b"A"
+                ));
+                assert_eq!(progress.sent(), 0);
+            }
+        }
     }
 
     #[test]
@@ -1143,7 +1559,8 @@ mod tests {
         commands
             .send(BackgroundCommand::Send {
                 bytes: payload.clone(),
-                editor: Some(Arc::default()),
+                source: SendSource::Editor,
+                accepted: Arc::default(),
             })
             .unwrap();
 
@@ -1214,7 +1631,7 @@ mod tests {
         ));
         assert!(matches!(
             batch.pop_back(),
-            Some(BackgroundEvent::EditorDrained)
+            Some(BackgroundEvent::SendDrained(SendSource::Editor))
         ));
         let Some(BackgroundEvent::DisplayGap { rx_bytes, tx_bytes }) = batch.pop_back() else {
             panic!("missing display gap");

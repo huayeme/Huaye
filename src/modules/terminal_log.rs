@@ -1,4 +1,5 @@
 use crate::core::config::DisplayMode;
+use crate::core::data_pipeline::incomplete_utf8_suffix;
 use chrono::{DateTime, Local};
 use memchr::memchr2;
 use std::cell::OnceCell;
@@ -79,32 +80,49 @@ struct RawRow {
     bytes: Range<usize>,
 }
 
+impl RawRow {
+    fn display_bytes(&self, mode: DisplayMode) -> Option<Range<usize>> {
+        match mode {
+            DisplayMode::Ascii => {
+                let payload = line_payload(&self.record.get().expect("record is finalized").bytes);
+                let visible = ascii_display_bytes(payload, &self.bytes);
+                // The first fragment represents a genuinely empty logical line.
+                (!visible.is_empty() || (payload.is_empty() && self.bytes.start == 0))
+                    .then_some(visible)
+            }
+            DisplayMode::Hex => Some(self.bytes.clone()),
+        }
+    }
+}
+
 impl LogLine {
-    fn new(row: RawRow, mode: DisplayMode, timestamp: bool) -> Self {
-        let mut text = String::new();
-        if timestamp {
-            let _ = write!(text, "[{}] ", row.time.format("%H:%M:%S.%3f"));
-        }
-        if row.sent {
-            text.push_str(">>> ");
-        }
-        let prefix_len = text.len();
+    fn new(row: RawRow, display_bytes: Range<usize>, mode: DisplayMode, timestamp: bool) -> Self {
         let bytes = &row
             .record
             .get()
             .expect("records are finalized before rendering")
             .bytes;
-        let display_bytes = match mode {
+        let visible = &bytes[display_bytes.clone()];
+        let mut text = String::new();
+        if timestamp {
+            let _ = write!(text, "[{}]", row.time.format("%H:%M:%S.%3f"));
+            if row.sent || !visible.is_empty() {
+                text.push(' ');
+            }
+        }
+        if row.sent {
+            text.push_str(">>>");
+            if !visible.is_empty() {
+                text.push(' ');
+            }
+        }
+        let prefix_len = text.len();
+        match mode {
             DisplayMode::Ascii => {
-                let payload = line_payload(bytes);
-                let start = utf8_boundary(payload, row.bytes.start.min(payload.len()));
-                let end = utf8_boundary(payload, row.bytes.end.min(payload.len()));
-                text.push_str(&String::from_utf8_lossy(&payload[start..end]));
-                start..end
+                text.push_str(&String::from_utf8_lossy(visible));
             }
             DisplayMode::Hex => {
                 const HEX: &[u8; 16] = b"0123456789ABCDEF";
-                let visible = &bytes[row.bytes.clone()];
                 text.reserve(visible.len() * 3);
                 for (index, &byte) in visible.iter().enumerate() {
                     if index > 0 {
@@ -113,9 +131,8 @@ impl LogLine {
                     text.push(char::from(HEX[usize::from(byte >> 4)]));
                     text.push(char::from(HEX[usize::from(byte & 0x0f)]));
                 }
-                row.bytes
             }
-        };
+        }
         Self {
             id: row.id,
             sent: row.sent,
@@ -152,7 +169,7 @@ impl LogLine {
         } else {
             self.bytes().len()
         };
-        if range.end == visible_end && (range.start < range.end || self.id == self.record_id()) {
+        if range.end == visible_end {
             range.end = self.bytes().len() + 1;
         }
         range
@@ -203,6 +220,11 @@ pub(super) fn line_payload(mut bytes: &[u8]) -> &[u8] {
         bytes = rest;
     }
     bytes
+}
+
+fn ascii_display_bytes(payload: &[u8], raw: &Range<usize>) -> Range<usize> {
+    utf8_boundary(payload, raw.start.min(payload.len()))
+        ..utf8_boundary(payload, raw.end.min(payload.len()))
 }
 
 // Keep a whole decoded character (including a replacement character) in the
@@ -288,6 +310,49 @@ pub(super) fn parse_hex(value: &str) -> Result<Vec<u8>, &'static str> {
     Ok(bytes)
 }
 
+struct RawRows {
+    fragments: VecDeque<(RawRow, bool)>,
+    visible: usize,
+    mode: DisplayMode,
+}
+
+impl RawRows {
+    fn new(mode: DisplayMode) -> Self {
+        Self {
+            fragments: VecDeque::new(),
+            visible: 0,
+            mode,
+        }
+    }
+
+    fn push(&mut self, row: RawRow, bytes: &[u8], finished: bool) {
+        let visible = match self.mode {
+            DisplayMode::Ascii => {
+                let payload = line_payload(bytes);
+                // A trailing partial character may move to a future fragment.
+                // Count only rows that are certain to draw when evicting older rows.
+                let stable_end = if !finished && payload.len() == bytes.len() {
+                    payload.len() - incomplete_utf8_suffix(payload)
+                } else {
+                    payload.len()
+                };
+                let visible = ascii_display_bytes(&payload[..stable_end], &row.bytes);
+                if visible.is_empty() && row.bytes.start != 0 && stable_end == payload.len() {
+                    return;
+                }
+                !visible.is_empty() || (payload.is_empty() && row.bytes.start == 0)
+            }
+            DisplayMode::Hex => true,
+        };
+        self.visible += usize::from(visible);
+        while self.visible > MAX_DISPLAY_ROWS {
+            let (_, visible) = self.fragments.pop_front().expect("a visible row exists");
+            self.visible -= usize::from(visible);
+        }
+        self.fragments.push_back((row, visible));
+    }
+}
+
 #[derive(Default)]
 struct RecordBuilder {
     bytes: Vec<u8>,
@@ -296,7 +361,7 @@ struct RecordBuilder {
 }
 
 impl RecordBuilder {
-    fn push(&mut self, packet: &PacketData, rows: &mut VecDeque<RawRow>) {
+    fn push(&mut self, packet: &PacketData, rows: &mut RawRows) {
         let mut offset = 0;
         while offset < packet.bytes.len() {
             if self.bytes.last() == Some(&b'\r') {
@@ -319,7 +384,7 @@ impl RecordBuilder {
         }
     }
 
-    fn push_part(&mut self, packet: &PacketData, part: Range<usize>, rows: &mut VecDeque<RawRow>) {
+    fn push_part(&mut self, packet: &PacketData, part: Range<usize>, rows: &mut RawRows) {
         let mut start = part.start;
         while start < part.end {
             let id = RecordId {
@@ -337,28 +402,29 @@ impl RecordBuilder {
             self.bytes.extend_from_slice(&packet.bytes[start..end]);
             start = end;
             if self.bytes.len() - fragment_start == MAX_FRAGMENT_BYTES {
-                self.flush_fragment(rows);
+                self.flush_fragment(rows, false);
             }
         }
     }
 
-    fn flush_fragment(&mut self, rows: &mut VecDeque<RawRow>) {
+    fn flush_fragment(&mut self, rows: &mut RawRows, finished: bool) {
         if let Some((id, time, sent, start)) = self.fragment.take() {
-            if rows.len() == MAX_DISPLAY_ROWS {
-                rows.pop_front();
-            }
-            rows.push_back(RawRow {
-                id,
-                time,
-                sent,
-                record: Rc::clone(&self.record.as_ref().expect("fragment has a record").1),
-                bytes: start..self.bytes.len(),
-            });
+            rows.push(
+                RawRow {
+                    id,
+                    time,
+                    sent,
+                    record: Rc::clone(&self.record.as_ref().expect("fragment has a record").1),
+                    bytes: start..self.bytes.len(),
+                },
+                &self.bytes,
+                finished,
+            );
         }
     }
 
-    fn finish(&mut self, rows: &mut VecDeque<RawRow>) {
-        self.flush_fragment(rows);
+    fn finish(&mut self, rows: &mut RawRows) {
+        self.flush_fragment(rows, true);
         if let Some((id, record)) = self.record.take() {
             let bytes = std::mem::take(&mut self.bytes);
             assert!(record.set(LogRecord { id, bytes }).is_ok());
@@ -455,14 +521,14 @@ impl LogCache {
 }
 
 fn build_log_lines(packets: &[&Packet], mode: DisplayMode, timestamp: bool) -> Vec<LogLine> {
-    let mut rows = VecDeque::new();
+    let mut rows = RawRows::new(mode);
     let mut received = RecordBuilder::default();
     let mut sent = RecordBuilder::default();
     let mut transfer = None;
     for packet in packets {
         match packet {
             Packet::Data(packet) if packet.sent && !packet.bytes.is_empty() => {
-                received.flush_fragment(&mut rows);
+                received.flush_fragment(&mut rows, false);
                 let id = packet.transfer.map(|(id, _)| id);
                 if transfer != id {
                     sent.finish(&mut rows);
@@ -473,8 +539,8 @@ fn build_log_lines(packets: &[&Packet], mode: DisplayMode, timestamp: bool) -> V
                     sent.finish(&mut rows);
                 }
             }
-            Packet::Data(packet) if !packet.sent => {
-                sent.flush_fragment(&mut rows);
+            Packet::Data(packet) if !packet.sent && !packet.bytes.is_empty() => {
+                sent.flush_fragment(&mut rows, false);
                 received.push(packet, &mut rows);
             }
             Packet::SessionBoundary => {
@@ -488,9 +554,18 @@ fn build_log_lines(packets: &[&Packet], mode: DisplayMode, timestamp: bool) -> V
     }
     received.finish(&mut rows);
     sent.finish(&mut rows);
-    rows.into_iter()
-        .map(|row| LogLine::new(row, mode, timestamp))
-        .collect()
+    let mut lines: Vec<_> = rows
+        .fragments
+        .into_iter()
+        .rev()
+        .filter_map(|(row, _)| {
+            let display_bytes = row.display_bytes(mode)?;
+            Some(LogLine::new(row, display_bytes, mode, timestamp))
+        })
+        .take(MAX_DISPLAY_ROWS)
+        .collect();
+    lines.reverse();
+    lines
 }
 
 #[cfg(test)]
@@ -558,6 +633,37 @@ mod tests {
     }
 
     #[test]
+    fn display_fragments_do_not_add_blank_lines_or_remove_real_ones() {
+        let now = Local::now();
+        for len in [3, MAX_FRAGMENT_BYTES - 1, MAX_FRAGMENT_BYTES] {
+            let mut payload = vec![b'x'; len];
+            payload.extend_from_slice(b"\r\n");
+            for split in [len, len + 1, len + 2] {
+                let packets = [
+                    Packet::data(now, payload[..split].to_vec(), false),
+                    Packet::data(now, b"ping".to_vec(), true),
+                    Packet::data(now, payload[split..].to_vec(), false),
+                    Packet::data(now, b"\r\nnext\n".to_vec(), false),
+                ];
+                let lines = log_lines(&packets, DisplayMode::Ascii, false);
+                assert_eq!(lines.len(), 4, "len={len} split={split}");
+                assert_eq!(lines[0].text.len(), len);
+                assert_eq!(lines[0].bytes(), payload);
+                assert_eq!(lines[1].text.as_str(), ">>> ping");
+                assert!(lines[2].text.is_empty());
+                assert_eq!(lines[3].text.as_str(), "next");
+                let hex = log_lines(&packets, DisplayMode::Hex, false);
+                let rx: Vec<_> = hex
+                    .iter()
+                    .filter(|l| !l.sent)
+                    .flat_map(|l| parse_hex(&l.text).unwrap())
+                    .collect();
+                assert_eq!(rx, [payload.as_slice(), b"\r\nnext\n"].concat());
+            }
+        }
+    }
+
+    #[test]
     fn ascii_line_reassembles_unicode_and_crlf_across_reads() {
         let time = Local::now();
         let text = "温度\r\n".as_bytes();
@@ -571,6 +677,91 @@ mod tests {
         assert_eq!(&lines[0].text[lines[0].prefix_len..], "温度");
         assert_eq!(lines[0].bytes(), text);
         assert!(!lines[0].sent);
+    }
+
+    #[test]
+    fn arbitrary_reads_and_writes_preserve_records_and_width_fragments() {
+        let time = Local::now();
+        let mut bytes = vec![b'x'; MAX_FRAGMENT_BYTES - 1];
+        bytes.extend_from_slice("😀温度\r\n\r\njust CR\rnext\n".as_bytes());
+        bytes.extend_from_slice(&[0xe6, 0xb8, b'?', 0xff, b'\n', 0xf0, 0x9f, 0x92]);
+
+        for sent in [false, true] {
+            let whole = [Packet::data(time, bytes.clone(), sent)];
+            for mode in [DisplayMode::Ascii, DisplayMode::Hex] {
+                let expected = log_lines(&whole, mode, true);
+                for size in [1, 2, 3, 7, 63, 64, 65, 1023, 1024, 1025] {
+                    let packets: Vec<_> = bytes
+                        .chunks(size)
+                        .enumerate()
+                        .map(|(index, part)| {
+                            let finished = (index + 1) * size >= bytes.len();
+                            Packet::fragment(
+                                time,
+                                part.to_vec(),
+                                sent,
+                                sent.then_some((1, finished)),
+                            )
+                        })
+                        .collect();
+                    let actual = log_lines(&packets, mode, true);
+                    assert_eq!(actual.len(), expected.len(), "fragment size {size}");
+                    for (actual, expected) in actual.iter().zip(&expected) {
+                        assert_eq!(actual.sent, expected.sent);
+                        assert_eq!(actual.text, expected.text);
+                        assert_eq!(actual.bytes(), expected.bytes());
+                        assert_eq!(actual.display_bytes(), expected.display_bytes());
+                        assert_eq!(actual.locate_bytes(), expected.locate_bytes());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_empty_record_spanning_directions_is_shown_once() {
+        let time = Local::now();
+        let packets = [
+            Packet::data(time, b"\r".to_vec(), false),
+            Packet::data(time, b"ping".to_vec(), true),
+            Packet::data(time, b"\n".to_vec(), false),
+        ];
+        let lines = log_lines(&packets, DisplayMode::Ascii, false);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].text.is_empty());
+        assert_eq!(lines[0].bytes(), b"\r\n");
+        assert_eq!(lines[1].text.as_str(), ">>> ping");
+        let hex = log_lines(&packets, DisplayMode::Hex, false);
+        assert_eq!(hex[0].text.as_str(), "0D");
+        assert_eq!(hex[1].text.as_str(), ">>> 70 69 6E 67");
+        assert_eq!(hex[2].text.as_str(), "0A");
+    }
+
+    #[test]
+    fn gaps_and_session_boundaries_finalize_partial_characters() {
+        let time = Local::now();
+        let packets = [
+            Packet::data(time, vec![0xe4, 0xb8], false),
+            Packet::fragment(time, vec![0xe6, 0xb8], true, Some((1, false))),
+            Packet::RxGap,
+            Packet::data(time, vec![0xad, b'\r'], false),
+            Packet::SessionBoundary,
+            Packet::fragment(time, vec![0xa9], true, Some((1, true))),
+            Packet::data(time, b"\n".to_vec(), false),
+        ];
+        let lines = log_lines(&packets, DisplayMode::Ascii, false);
+        assert_eq!(
+            lines
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>(),
+            ["�", ">>> �", "�", ">>> �", ""]
+        );
+        assert_eq!(lines[0].bytes(), [0xe4, 0xb8]);
+        assert_eq!(lines[1].bytes(), [0xe6, 0xb8]);
+        assert_eq!(lines[2].bytes(), [0xad, b'\r']);
+        assert_eq!(lines[3].bytes(), [0xa9]);
+        assert_eq!(lines[4].bytes(), b"\n");
     }
 
     #[test]
@@ -658,6 +849,31 @@ mod tests {
         assert_eq!(lines.len(), MAX_DISPLAY_ROWS);
         assert_eq!(lines[0].id.offset, 2);
         assert_eq!(lines.last().unwrap().text.as_str(), "latest");
+    }
+
+    #[test]
+    fn continuation_fragments_count_toward_the_temporary_row_bound() {
+        let time = Local::now();
+        let record = Rc::new(OnceCell::new());
+        let bytes = vec![b'x'; MAX_DISPLAY_ROWS + 3];
+        for mode in [DisplayMode::Ascii, DisplayMode::Hex] {
+            let mut rows = RawRows::new(mode);
+            for offset in 0..bytes.len() {
+                rows.push(
+                    RawRow {
+                        id: RecordId { packet: 0, offset },
+                        time,
+                        sent: false,
+                        record: Rc::clone(&record),
+                        bytes: offset..offset + 1,
+                    },
+                    &bytes[..offset + 1],
+                    false,
+                );
+            }
+            assert_eq!(rows.fragments.len(), MAX_DISPLAY_ROWS);
+            assert_eq!(rows.fragments.front().unwrap().0.bytes.start, 3);
+        }
     }
 
     #[test]

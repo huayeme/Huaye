@@ -1,4 +1,5 @@
 use crate::core::config::CapturePreferences;
+use crate::core::data_pipeline::incomplete_utf8_suffix;
 use chrono::{DateTime, Local};
 use flume::{Receiver, Sender, TrySendError};
 use std::fs::{self, File, OpenOptions};
@@ -293,7 +294,7 @@ fn run_capture(
         return Err(err);
     }
     let complete = !notice.interrupted.load(Ordering::Acquire);
-    if let Err(error) = writer.flush_text_tails(probe, complete) {
+    if let Err(error) = writer.flush_text_tails(Instant::now(), probe, complete) {
         let _ = writer.finish_segment(false);
         return Err(error);
     }
@@ -384,12 +385,9 @@ impl<'a> CaptureWriter<'a> {
             ));
         }
         let has_records = self.files.iter().any(Option::is_some);
-        let rotate = has_records
-            && (now.duration_since(self.started) >= self.limits.segment_age
-                || self.file_length(raw_file) + raw_length > self.limits.segment_bytes
-                || self.file_length(2) + text_length > self.limits.segment_bytes);
+        let rotate = self.needs_rotation(now, raw_file, raw_length, text_length);
         if rotate {
-            self.rotate(now)?;
+            self.rotate(now, true)?;
         }
         if !has_records {
             self.started = now;
@@ -427,12 +425,9 @@ impl<'a> CaptureWriter<'a> {
     fn encode_text_record(&mut self, record: &CaptureRecord) -> io::Result<()> {
         let tail = &mut self.text_tails[record.direction.file()];
         let previous = tail.take();
-        let time = previous
-            .as_ref()
-            .map_or(record.time, |previous| previous.time);
-        let bytes = if let Some(previous) = previous {
+        let bytes = if let Some(previous) = &previous {
             self.text_input.clear();
-            self.text_input.extend(previous.bytes);
+            self.text_input.extend_from_slice(&previous.bytes);
             self.text_input.extend_from_slice(&record.bytes);
             self.text_input.as_slice()
         } else {
@@ -440,13 +435,39 @@ impl<'a> CaptureWriter<'a> {
         };
         let end = bytes.len() - incomplete_utf8_suffix(bytes);
         self.text.clear();
-        if end != 0 {
-            encode_line(&mut self.text, time, record.direction, &bytes[..end])?;
+        let mut start = 0;
+        if let Some(previous) = previous.as_ref().filter(|_| end != 0) {
+            if previous.time != record.time {
+                // Only the character assembled from the pending bytes belongs
+                // to the earlier event. The rest arrived with this record.
+                let first = bytes[..end].utf8_chunks().next().expect("nonempty input");
+                start = first
+                    .valid()
+                    .chars()
+                    .next()
+                    .map_or(first.invalid().len(), char::len_utf8);
+                encode_line(
+                    &mut self.text,
+                    previous.time,
+                    record.direction,
+                    &bytes[..start],
+                )?;
+            }
+        }
+        if start < end {
+            encode_line(
+                &mut self.text,
+                record.time,
+                record.direction,
+                &bytes[start..end],
+            )?;
         }
         if end != bytes.len() {
             *tail = Some(CaptureRecord {
                 direction: record.direction,
-                time: if end == 0 { time } else { record.time },
+                time: previous
+                    .filter(|_| end == 0)
+                    .map_or(record.time, |previous| previous.time),
                 bytes: bytes[end..].to_vec(),
             });
         }
@@ -455,16 +476,18 @@ impl<'a> CaptureWriter<'a> {
 
     fn flush_text_tails(
         &mut self,
+        now: Instant,
         probe: &mut impl FnMut(&Path) -> io::Result<u64>,
         complete: bool,
     ) -> io::Result<()> {
-        for record in std::mem::take(&mut self.text_tails).into_iter().flatten() {
+        let mut tails = std::mem::take(&mut self.text_tails);
+        tails.sort_by_key(|tail| tail.as_ref().map(|record| record.time));
+        for record in tails.into_iter().flatten() {
+            self.text.clear();
             encode_line(&mut self.text, record.time, record.direction, &record.bytes)?;
             let incoming = self.text.len() as u64;
-            let now = Instant::now();
-            if self.file_length(2) + incoming > self.limits.segment_bytes {
-                self.finish_segment(complete)?;
-                self.segment += 1;
+            if self.needs_rotation(now, record.direction.file(), 0, incoming) {
+                self.rotate(now, complete)?;
             }
             self.check_space(incoming, now, probe)?;
             Self::write_file(
@@ -488,7 +511,7 @@ impl<'a> CaptureWriter<'a> {
         }
         self.check_space(0, now, probe)?;
         if now.duration_since(self.started) >= self.limits.segment_age {
-            return self.rotate(now);
+            return self.rotate(now, true);
         }
         for file in self.files.iter_mut().flatten() {
             file.output.flush()?;
@@ -496,8 +519,21 @@ impl<'a> CaptureWriter<'a> {
         Ok(())
     }
 
-    fn rotate(&mut self, now: Instant) -> io::Result<()> {
-        self.finish_segment(true)?;
+    fn needs_rotation(
+        &self,
+        now: Instant,
+        raw_file: usize,
+        raw_length: u64,
+        text_length: u64,
+    ) -> bool {
+        self.files.iter().any(Option::is_some)
+            && (now.duration_since(self.started) >= self.limits.segment_age
+                || self.file_length(raw_file) + raw_length > self.limits.segment_bytes
+                || self.file_length(2) + text_length > self.limits.segment_bytes)
+    }
+
+    fn rotate(&mut self, now: Instant, complete: bool) -> io::Result<()> {
+        self.finish_segment(complete)?;
         self.segment += 1;
         self.started = now;
         Ok(())
@@ -587,29 +623,12 @@ impl CaptureFile {
     }
 }
 
-fn incomplete_utf8_suffix(bytes: &[u8]) -> usize {
-    let start = bytes.len().saturating_sub(3);
-    for offset in (start..bytes.len()).rev() {
-        let first = bytes[offset];
-        if first & 0xc0 != 0x80 {
-            if first >= 0xc2
-                && std::str::from_utf8(&bytes[offset..]).is_err_and(|err| err.error_len().is_none())
-            {
-                return bytes.len() - offset;
-            }
-            break;
-        }
-    }
-    0
-}
-
 fn encode_line(
     output: &mut Vec<u8>,
     time: DateTime<Local>,
     direction: CaptureDirection,
     bytes: &[u8],
 ) -> io::Result<()> {
-    output.clear();
     write!(
         output,
         "[{}] {} ",
@@ -835,6 +854,176 @@ mod tests {
     }
 
     #[test]
+    fn at_32_mib_the_readable_file_can_rotate_with_only_25_mib_of_rx() {
+        let now = Instant::now();
+        let time = Local::now();
+        let preferences = CapturePreferences {
+            segment_size_mib: 32,
+            ..CapturePreferences::default()
+        };
+        assert_eq!(CaptureLimits::from(&preferences).segment_bytes, 33_554_432);
+
+        let mut payload = vec![b'x'; 1024];
+        payload[768..].fill(b'\n');
+        let rx = CaptureRecord {
+            direction: CaptureDirection::Rx,
+            time,
+            bytes: payload,
+        };
+        let tx = CaptureRecord {
+            direction: CaptureDirection::Tx,
+            time,
+            bytes: b"OK".to_vec(),
+        };
+        for raw in [false, true] {
+            let dir = TestDirectory::new();
+            let mut writer = CaptureWriter::new(
+                &dir.0,
+                CaptureModes {
+                    raw,
+                    readable: true,
+                },
+                CaptureLimits::from(&preferences),
+                now,
+            );
+            writer.write(&tx, now, &mut unrestricted).unwrap();
+            for _ in 0..25_614 {
+                writer.write(&rx, now, &mut unrestricted).unwrap();
+            }
+            assert_eq!(writer.segment, 1);
+            assert_eq!(writer.file_length(2), 33_554_372);
+
+            writer.write(&rx, now, &mut unrestricted).unwrap();
+            assert_eq!(writer.segment, 2);
+            writer.write(&tx, now, &mut unrestricted).unwrap();
+            writer.finish_segment(true).unwrap();
+
+            let length = |name: &str| fs::metadata(dir.0.join(name)).unwrap().len();
+            assert_eq!(length("000001.log"), 33_554_372);
+            assert_eq!(length("000002.log"), 1_342);
+            if raw {
+                assert_eq!(length("000001-rx.bin"), 26_228_736);
+                assert_eq!(length("000001-tx.bin"), 2);
+                assert_eq!(length("000002-rx.bin"), 1024);
+                assert_eq!(length("000002-tx.bin"), 2);
+            } else {
+                assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
+            }
+        }
+    }
+
+    #[test]
+    fn binary_only_allows_exactly_32_mib_per_direction() {
+        let dir = TestDirectory::new();
+        let now = Instant::now();
+        let mut writer = CaptureWriter::new(
+            &dir.0,
+            CaptureModes {
+                raw: true,
+                readable: false,
+            },
+            CaptureLimits::from(&CapturePreferences {
+                segment_size_mib: 32,
+                ..CapturePreferences::default()
+            }),
+            now,
+        );
+        let rx = packet(CaptureDirection::Rx, &[0xff; CHUNK_BYTES]);
+        let tx = packet(CaptureDirection::Tx, b"OK");
+        writer.write(&tx, now, &mut unrestricted).unwrap();
+        for _ in 0..2048 {
+            writer.write(&rx, now, &mut unrestricted).unwrap();
+        }
+        assert_eq!(writer.segment, 1);
+        assert_eq!(writer.file_length(0), 33_554_432);
+
+        writer.write(&tx, now, &mut unrestricted).unwrap();
+        assert_eq!(writer.segment, 1);
+        writer.write(&rx, now, &mut unrestricted).unwrap();
+        assert_eq!(writer.segment, 2);
+        writer.finish_segment(true).unwrap();
+
+        let length = |name: &str| fs::metadata(dir.0.join(name)).unwrap().len();
+        assert_eq!(length("000001-rx.bin"), 33_554_432);
+        assert_eq!(length("000001-tx.bin"), 4);
+        assert_eq!(length("000002-rx.bin"), CHUNK_BYTES as u64);
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn closing_text_tails_respects_age_from_the_first_write() {
+        let now = Instant::now();
+        let age = Duration::from_secs(60);
+        for (elapsed, final_segment) in [(age - Duration::from_millis(1), 1), (age, 2)] {
+            let dir = TestDirectory::new();
+            let mut writer = CaptureWriter::new(
+                &dir.0,
+                CaptureModes {
+                    raw: true,
+                    readable: true,
+                },
+                limits(32 * 1024 * 1024, age),
+                now,
+            );
+            let start = now + age;
+            writer
+                .write(
+                    &packet(CaptureDirection::Rx, b"A\xf0"),
+                    start,
+                    &mut unrestricted,
+                )
+                .unwrap();
+            writer
+                .flush_text_tails(start + elapsed, &mut unrestricted, true)
+                .unwrap();
+            assert_eq!(writer.segment, final_segment);
+            writer.finish_segment(true).unwrap();
+
+            assert_eq!(fs::read(dir.0.join("000001-rx.bin")).unwrap(), b"A\xf0");
+            let log = fs::read_to_string(dir.0.join(format!("{final_segment:06}.log"))).unwrap();
+            assert!(log.ends_with(" RX \\xF0\n"));
+            assert_eq!(log.contains(" RX A\n"), final_segment == 1);
+            assert!(!dir.0.join("000002-rx.bin").exists());
+        }
+    }
+
+    #[test]
+    fn age_rotation_keeps_the_session_directory_and_reconnect_restarts_numbering() {
+        let base = TestDirectory::new();
+        let now = Instant::now();
+        let age = Duration::from_secs(60);
+        let modes = CaptureModes {
+            raw: true,
+            readable: true,
+        };
+        let first = new_session_dir(&base.0, "COM5").unwrap();
+        let mut writer = CaptureWriter::new(&first, modes, limits(1024, age), now);
+        let rx = packet(CaptureDirection::Rx, b"rx");
+        let tx = packet(CaptureDirection::Tx, b"tx");
+        writer.write(&rx, now, &mut unrestricted).unwrap();
+        writer.write(&tx, now, &mut unrestricted).unwrap();
+        writer.maintain(now + age, &mut unrestricted).unwrap();
+        assert_eq!(fs::read_dir(&first).unwrap().count(), 3);
+        assert!(first.join("000001-rx.bin").is_file());
+        assert!(first.join("000001-tx.bin").is_file());
+        assert!(first.join("000001.log").is_file());
+        writer.write(&rx, now + age, &mut unrestricted).unwrap();
+        writer.finish_segment(true).unwrap();
+        assert!(first.join("000002-rx.bin").is_file());
+        assert!(first.join("000002.log").is_file());
+        assert!(!first.join("000002-tx.bin").exists());
+
+        let second = new_session_dir(&base.0, "COM5").unwrap();
+        assert_ne!(first, second);
+        let mut writer = CaptureWriter::new(&second, modes, limits(1024, age), now + age);
+        writer.write(&rx, now + age, &mut unrestricted).unwrap();
+        writer.finish_segment(true).unwrap();
+        assert!(second.join("000001-rx.bin").is_file());
+        assert!(second.join("000001.log").is_file());
+        assert!(!second.join("000002-rx.bin").exists());
+    }
+
+    #[test]
     fn low_space_and_io_errors_fail_without_replacing_existing_files() {
         let dir = TestDirectory::new();
         let now = Instant::now();
@@ -943,6 +1132,117 @@ mod tests {
         assert_eq!(
             fs::read(dir.0.join("000001-rx.bin")).unwrap(),
             [0xe4, 0xb8, 0xad, 0xf0]
+        );
+    }
+
+    #[test]
+    fn readable_capture_preserves_escaped_content_across_every_read_boundary() {
+        let dir = TestDirectory::new();
+        let now = Instant::now();
+        let time = Local::now();
+        let input = [
+            "开头😀\r\n\r\n\\结尾\r".as_bytes(),
+            &[0xff, 0xe6, 0xb8, b'!', 0xf0, 0x9f],
+        ]
+        .concat();
+        let expected = r"开头😀\r\n\r\n\\结尾\r\xFF\xE6\xB8!\xF0\x9F";
+        for split in 0..=input.len() {
+            let mut writer = CaptureWriter::new(
+                &dir.0,
+                CaptureModes {
+                    raw: true,
+                    readable: true,
+                },
+                CaptureLimits::default(),
+                now,
+            );
+            writer.segment = split as u64 + 1;
+            for (direction, bytes) in [
+                (CaptureDirection::Rx, &input[..split]),
+                (CaptureDirection::Tx, b"\r\n"),
+                (CaptureDirection::Rx, &input[split..]),
+            ] {
+                if !bytes.is_empty() {
+                    writer
+                        .write(
+                            &CaptureRecord {
+                                direction,
+                                time,
+                                bytes: bytes.to_vec(),
+                            },
+                            now,
+                            &mut unrestricted,
+                        )
+                        .unwrap();
+                }
+            }
+            writer
+                .flush_text_tails(now, &mut unrestricted, true)
+                .unwrap();
+            writer.finish_segment(true).unwrap();
+            let segment = writer.segment;
+            let text = fs::read_to_string(dir.0.join(format!("{segment:06}.log"))).unwrap();
+            let decoded: String = text
+                .lines()
+                .filter_map(|line| line.split_once("] RX ").map(|(_, body)| body))
+                .collect();
+            assert_eq!(decoded, expected, "split at {split}");
+            assert!(text.contains("] TX \\r\\n\n"));
+            assert_eq!(
+                fs::read(dir.0.join(format!("{segment:06}-rx.bin"))).unwrap(),
+                input
+            );
+            assert_eq!(
+                fs::read(dir.0.join(format!("{segment:06}-tx.bin"))).unwrap(),
+                b"\r\n"
+            );
+        }
+    }
+
+    #[test]
+    fn completing_a_utf8_character_does_not_change_the_timestamp_of_following_bytes() {
+        let dir = TestDirectory::new();
+        let now = Instant::now();
+        let mut writer = CaptureWriter::new(
+            &dir.0,
+            CaptureModes {
+                raw: false,
+                readable: true,
+            },
+            CaptureLimits::default(),
+            now,
+        );
+        let first = Local::now();
+        let second = first + chrono::TimeDelta::seconds(1);
+        let third = second + chrono::TimeDelta::seconds(1);
+        for (direction, time, bytes) in [
+            (CaptureDirection::Rx, first, &[0xe4, 0xb8][..]),
+            (CaptureDirection::Tx, second, b"interleaved"),
+            (CaptureDirection::Rx, third, &[0xad, b'x', b'\r', b'\n']),
+        ] {
+            writer
+                .write(
+                    &CaptureRecord {
+                        direction,
+                        time,
+                        bytes: bytes.to_vec(),
+                    },
+                    now,
+                    &mut unrestricted,
+                )
+                .unwrap();
+        }
+        writer.finish_segment(true).unwrap();
+        let text = fs::read_to_string(dir.0.join("000001.log")).unwrap();
+        let format = "%Y-%m-%d %H:%M:%S%.3f";
+        assert_eq!(
+            text,
+            format!(
+                "[{}] TX interleaved\n[{}] RX 中\n[{}] RX x\\r\\n\n",
+                second.format(format),
+                first.format(format),
+                third.format(format)
+            )
         );
     }
 
