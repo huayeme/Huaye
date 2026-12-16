@@ -66,7 +66,7 @@ fn send_text_bounds(frame: egui::Rect, radius: u8, line_height: f32) -> egui::Re
     let vertical = ((frame.height() - line_height.ceil() - 2.0) * 0.5).clamp(0.0, 10.0);
     // 横纵留白覆盖圆角，并给描边留出余量。
     let horizontal = (f32::from(radius) - vertical + 2.0)
-        .max(12.0)
+        .max(9.0)
         .min(frame.width() / 3.0);
     let mut text = frame.shrink2(egui::vec2(horizontal, vertical));
     // 少量放宽底部留白，避免仅差一两个像素就少显示一行。
@@ -715,16 +715,18 @@ impl Terminal {
                         .find(|(k, _)| *k == self.$field)
                         .map_or("", |(_, v)| *v);
                     row(ui, $label, &mut |ui| {
-                        let menu = egui::ComboBox::from_id_salt(stringify!($field))
-                            .icon(controls::chevron)
-                            .width(edit_w)
-                            .truncate()
-                            .selected_text(selected)
-                            .show_ui(ui, |ui| {
+                        let menu = controls::combo_box(
+                            ui,
+                            t,
+                            stringify!($field),
+                            edit_w,
+                            selected,
+                            |ui| {
                                 for (k, v) in options {
                                     ui.selectable_value(&mut self.$field, k, v);
                                 }
-                            });
+                            },
+                        );
                         controls::reveal_on_focus(&menu.response);
                     });
                 }};
@@ -741,19 +743,15 @@ impl Terminal {
                 } else {
                     terminal.selected_port.as_str()
                 };
-                let menu = egui::ComboBox::from_id_salt("port")
-                    .icon(controls::chevron)
-                    .width(width)
-                    .truncate()
-                    .selected_text(port)
-                    .show_ui(ui, |ui| {
-                        if terminal.available_ports.is_empty() {
-                            ui.label("未检测到串口");
-                        }
-                        for port in &terminal.available_ports {
-                            ui.selectable_value(&mut terminal.selected_port, port.clone(), port);
-                        }
-                    });
+                let port = egui::RichText::new(port);
+                let menu = controls::combo_box(ui, t, "port", width, port, |ui| {
+                    if terminal.available_ports.is_empty() {
+                        ui.label("未检测到串口");
+                    }
+                    for port in &terminal.available_ports {
+                        ui.selectable_value(&mut terminal.selected_port, port.clone(), port);
+                    }
+                });
                 controls::reveal_on_focus(&menu.response);
             };
             let refresh = |ui: &mut egui::Ui, terminal: &mut Self| {
@@ -820,17 +818,13 @@ impl Terminal {
         } else {
             "打开串口"
         };
-        let connect = egui::Button::new(
-            egui::RichText::new(btn)
-                .color(egui::Color32::WHITE)
-                .strong(),
-        )
-        .fill(if self.is_open() || self.is_closing() {
-            t.btn_close_bg
-        } else {
-            t.logo_color
-        })
-        .corner_radius(t.control_radius(egui::vec2(width, 36.)));
+        let connect = egui::Button::new(egui::RichText::new(btn).color(egui::Color32::WHITE))
+            .fill(if self.is_open() || self.is_closing() {
+                t.btn_close_bg
+            } else {
+                t.logo_color
+            })
+            .corner_radius(t.control_radius(egui::vec2(width, 36.)));
         let response = ui
             .add_enabled_ui(!self.is_connecting() && !self.is_closing(), |ui| {
                 ui.add_sized([width, 36.], connect)
@@ -875,9 +869,14 @@ impl Terminal {
             ),
         ] {
             ui.horizontal_wrapped(|ui| {
-                let (r, _) = ui.allocate_exact_size(egui::Vec2::splat(16.), egui::Sense::hover());
-                kind.paint(ui.painter(), r.center(), 15., color);
-                label(ui, key);
+                controls::icon_label(
+                    ui,
+                    kind,
+                    16.,
+                    color,
+                    controls::field_label(t, key),
+                    egui::TextWrapMode::Extend,
+                );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let hint = if kind == Icon::Up {
                         format!("{bytes} B · 驱动已接受的字节数，设备是否收到需看设备应答")
@@ -896,6 +895,7 @@ impl Terminal {
             .id_salt("baud-rate")
             .desired_width(width)
             .min_size(egui::vec2(0., height))
+            .background_color(t.widget_bg_color.to_opaque())
             .suffix(egui::Atom::custom(
                 arrow,
                 egui::vec2(ui.spacing().icon_width, 20.),
@@ -913,12 +913,12 @@ impl Terminal {
             let popup = egui::Popup::menu(&button)
                 .anchor(field.response.rect)
                 .gap(4.)
+                .style(controls::dropdown_menu_style(t))
                 .width(menu_width);
             let open = popup.is_open();
             controls::chevron(ui, rect, ui.style().interact(&button), open);
             popup.show(|ui| {
                 ui.set_min_width(menu_width);
-                ui.visuals_mut().selection.bg_fill = t.logo_color.gamma_multiply(0.14);
                 controls::scroll_area(egui::ScrollArea::vertical())
                     .max_height(260.)
                     .show(ui, |ui| {
@@ -944,33 +944,30 @@ impl Terminal {
 
     fn mode(ui: &mut egui::Ui, t: &ThemeConfig, mode: &mut DisplayMode) -> bool {
         let old = *mode;
-        if ui.available_width() < 120. {
-            let label = if old == DisplayMode::Hex {
-                "HEX"
-            } else {
-                "UTF-8"
-            };
-            if ui.button(label).on_hover_text("切换 UTF-8 / HEX").clicked() {
-                *mode = if old == DisplayMode::Hex {
-                    DisplayMode::Ascii
-                } else {
-                    DisplayMode::Hex
-                };
+        let labels = ["UTF-8", "HEX"];
+        let formats = [DisplayMode::Ascii, DisplayMode::Hex];
+        let selected = usize::from(old == DisplayMode::Hex);
+        let width = ui.available_width().min(controls::FORMAT_WIDTH);
+        let font = controls::body_font(t);
+        let label_width = labels
+            .iter()
+            .map(|label| {
+                ui.painter()
+                    .layout_no_wrap((*label).to_owned(), font.clone(), t.text_color)
+                    .size()
+                    .x
+            })
+            .fold(0., f32::max);
+        if width >= 2. * (label_width + 8.) {
+            if let Some(index) = controls::segments(ui, t, labels, Some(selected), width) {
+                *mode = formats[index];
             }
-            return old != *mode;
-        }
-        if let Some(i) = controls::segments(
-            ui,
-            t,
-            ["UTF-8", "HEX"],
-            Some(usize::from(old == DisplayMode::Hex)),
-            116.,
-        ) {
-            *mode = if i == 0 {
-                DisplayMode::Ascii
-            } else {
-                DisplayMode::Hex
-            };
+        } else {
+            let button =
+                egui::Button::new(labels[selected]).wrap_mode(egui::TextWrapMode::Truncate);
+            if ui.add(button).on_hover_text("切换 UTF-8 / HEX").clicked() {
+                *mode = formats[1 - selected];
+            }
         }
         old != *mode
     }
@@ -1281,45 +1278,60 @@ impl Terminal {
     }
 
     fn send(&mut self, ui: &mut egui::Ui, t: &ThemeConfig, tx: &Sender<AppEvent>) {
-        let w = ui.available_width();
-        if ui.available_height() > 72. {
-            ui.horizontal(|ui| {
-                // 保留图标、间距和格式切换按钮的宽度，窄窗只缩短标题文字。
-                let title =
-                    if w < 4. * t.heading_font_size as f32 + controls::body_font(t).size * 6. {
-                        "发送"
-                    } else {
-                        "数据发送"
-                    };
-                controls::heading(ui, t, Icon::Send, title);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    Self::mode(ui, t, &mut self.tx_display_mode);
-                });
+        let panel = ui.available_rect_before_wrap();
+        if !panel.is_positive() {
+            return;
+        }
+        let w = panel.width();
+        let gap = (w * 0.025).clamp(4., 8.);
+        let stop_left =
+            (self.timer.active_count() != 0).then(|| panel.right() - (w * 0.12).clamp(61., 74.));
+        let send_right = stop_left.map_or(panel.right(), |left| left - gap);
+        let send_width = ((send_right - panel.left()) * 0.4).clamp(50., controls::FORMAT_WIDTH);
+        let send_left = send_right - send_width;
+        let header_hint = (panel.height() > 72.).then(|| {
+            let header = ui.horizontal(|ui| {
+                let title_width = send_left - panel.left() - ui.spacing().item_spacing.x;
+                let font_size = controls::heading_font(t).size;
+                if title_width >= 26. + 4. * font_size {
+                    controls::heading(ui, t, Icon::Send, "数据发送");
+                } else if title_width >= 26. + 2. * font_size {
+                    controls::heading(ui, t, Icon::Send, "发送");
+                }
+                let mut format_rect = ui.available_rect_before_wrap();
+                let hint_left = format_rect.left();
+                format_rect.set_left(send_left);
+                format_rect.set_right(send_right);
+                ui.scope_builder(
+                    egui::UiBuilder::new().max_rect(format_rect).layout(
+                        egui::Layout::left_to_right(egui::Align::Center).with_main_justify(true),
+                    ),
+                    |ui| Self::mode(ui, t, &mut self.tx_display_mode),
+                );
+                hint_left
             });
             ui.add_space(3.);
-        }
+            egui::Rect::from_x_y_ranges(
+                header.inner..=send_left - ui.spacing().item_spacing.x,
+                header.response.rect.y_range(),
+            )
+        });
         let area = ui.available_rect_before_wrap();
         if !area.is_positive() {
             return;
         }
         let mut validation = Self::validate_payload(&self.tx_text, self.tx_display_mode);
         let mut invalid = !self.tx_text.is_empty() && validation.is_err();
-        let recoverable = self.has_recoverable_draft();
-        let footer_height = if (invalid || recoverable) && area.height() >= 38. {
+        let footer_height = if self.has_recoverable_draft() && area.height() >= 38. {
             21.
         } else {
             0.
         };
-        let gap = (w * 0.025).clamp(4., 8.);
         let bottom = area.bottom() - footer_height;
-        let mut send_rect = egui::Rect::from_min_max(area.min, egui::pos2(area.right(), bottom));
-        let stop_rect = (self.timer.active_count() != 0).then(|| {
-            let mut rect = send_rect;
-            rect.set_left(area.right() - (w * 0.12).clamp(61., 74.));
-            send_rect.set_right(rect.left() - gap);
-            rect
-        });
-        send_rect.set_left(send_rect.right() - (w * 0.16).clamp(50., 96.));
+        let send_rect = egui::Rect::from_min_max(
+            egui::pos2(send_left, area.top()),
+            egui::pos2(send_right, bottom),
+        );
         let input = egui::Rect::from_min_max(area.min, egui::pos2(send_rect.left() - gap, bottom));
         let input_radius = t.control_radius(input.size());
         let mut enter = false;
@@ -1337,7 +1349,7 @@ impl Terminal {
                 input,
                 input_radius,
                 t.widget_bg_color,
-                controls::line(t),
+                controls::field_line(t),
                 egui::StrokeKind::Inside,
             );
             let hint = if input.width() < 250. {
@@ -1358,7 +1370,10 @@ impl Terminal {
                     ui.shrink_clip_rect(inner);
                     controls::scroll_area(egui::ScrollArea::vertical())
                         .id_salt("tx")
-                        .content_margin(egui::Margin::symmetric(controls::SCROLL_INSET, 0))
+                        .content_margin(egui::Margin {
+                            right: controls::SCROLL_INSET,
+                            ..egui::Margin::ZERO
+                        })
                         .max_height(inner.height())
                         .min_scrolled_height(0.0)
                         .auto_shrink([false, false])
@@ -1430,6 +1445,9 @@ impl Terminal {
             }
             invalid = now_invalid;
         }
+        if let (Some(rect), Some(error)) = (header_hint, validation.err().filter(|_| invalid)) {
+            controls::validation_hint(ui, t, rect, error);
+        }
         if input.is_positive() && (focused || invalid) {
             let color = if invalid {
                 t.btn_close_bg
@@ -1458,7 +1476,7 @@ impl Terminal {
         } else {
             (controls::muted(t), t.widget_bg_color)
         };
-        let button = egui::Button::new(egui::RichText::new(button_text).strong().color(foreground))
+        let button = egui::Button::new(egui::RichText::new(button_text).color(foreground))
             .fill(background)
             .wrap_mode(egui::TextWrapMode::Extend)
             .corner_radius(t.control_radius(send_rect.size()));
@@ -1490,7 +1508,11 @@ impl Terminal {
                 ui.ctx().request_repaint();
             }
         }
-        if let Some(rect) = stop_rect {
+        if let Some(left) = stop_left {
+            let rect = egui::Rect::from_min_max(
+                egui::pos2(left, area.top()),
+                egui::pos2(panel.right(), bottom),
+            );
             self.quick_stop_timers(ui, t, rect);
         }
 
@@ -1500,34 +1522,19 @@ impl Terminal {
                 area.max,
             );
             ui.scope_builder(egui::UiBuilder::new().max_rect(footer), |ui| {
-                ui.horizontal(|ui| {
-                    if recoverable {
-                        let can_restore = self.tx_text.is_empty();
-                        let restore =
-                            ui.add_enabled(can_restore, egui::Button::new("恢复草稿").small());
-                        if restore
-                            .on_hover_text(
-                                self.recoverable_drafts
-                                    .front()
-                                    .map_or_else(String::new, SendDraft::unconfirmed),
-                            )
-                            .on_disabled_hover_text("请先复制并清空当前草稿")
-                            .clicked()
-                        {
-                            self.restore_draft();
-                        }
-                    }
-                    if let Some(error) = validation.err().filter(|_| invalid) {
-                        let (icon, _) =
-                            ui.allocate_exact_size(egui::Vec2::splat(13.), egui::Sense::hover());
-                        Icon::Warning.paint(ui.painter(), icon.center(), 13., t.btn_close_bg);
-                        ui.add(
-                            egui::Label::new(controls::secondary(t, error).color(t.btn_close_bg))
-                                .truncate(),
-                        )
-                        .on_hover_text(error);
-                    }
-                });
+                let can_restore = self.tx_text.is_empty();
+                let restore = ui.add_enabled(can_restore, egui::Button::new("恢复草稿").small());
+                if restore
+                    .on_hover_text(
+                        self.recoverable_drafts
+                            .front()
+                            .map_or_else(String::new, SendDraft::unconfirmed),
+                    )
+                    .on_disabled_hover_text("请先复制并清空当前草稿")
+                    .clicked()
+                {
+                    self.restore_draft();
+                }
             });
         }
     }
@@ -1736,6 +1743,78 @@ mod tests {
         );
         output.textures_delta.clear();
         output
+    }
+
+    #[test]
+    fn send_format_and_button_share_both_edges() {
+        for (width, scale, mode) in [
+            (520., 1., DisplayMode::Ascii),
+            (520., 1.25, DisplayMode::Hex),
+            (180., 1.5, DisplayMode::Ascii),
+        ] {
+            let ctx = egui::Context::default();
+            crate::setup_custom_fonts(&ctx);
+            let theme = ThemeConfig::default();
+            let (tx, _notices) = flume::unbounded();
+            let mut terminal = Terminal {
+                connection: ConnectionState::Open,
+                tx_display_mode: mode,
+                tx_text: "01".into(),
+                ..Default::default()
+            };
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 120.),
+                )),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(scale);
+            let mut output = ctx.run_ui(input, |ui| {
+                controls::apply_theme(ui, &theme);
+                terminal.send(ui, &theme, &tx);
+            });
+            output.textures_delta.clear();
+            let selected = visible_text(
+                &output,
+                if mode == DisplayMode::Hex {
+                    "HEX"
+                } else {
+                    "UTF-8"
+                },
+            )
+            .unwrap();
+            let rectangles = |color| {
+                output
+                    .shapes
+                    .iter()
+                    .filter_map(move |shape| match &shape.shape {
+                        egui::Shape::Rect(shape) if shape.fill == color => Some(shape.rect),
+                        _ => None,
+                    })
+            };
+            let button = rectangles(theme.logo_color).next().expect("send button");
+            let format = rectangles(theme.widget_bg_color)
+                .find(|rect| rect.contains_rect(selected))
+                .expect("send format control");
+            let same_edge = |a: f32, b: f32| assert!((a - b).abs() <= 0.5 / scale, "{a} vs {b}");
+            same_edge(format.left(), button.left());
+            same_edge(format.right(), button.right());
+            if width == 520. {
+                let segment = rectangles(theme.title_bg_color)
+                    .find(|rect| rect.contains_rect(selected) && rect.width() < format.width())
+                    .expect("selected format segment");
+                if mode == DisplayMode::Hex {
+                    same_edge(segment.right(), button.right());
+                } else {
+                    same_edge(segment.left(), button.left());
+                }
+            }
+        }
     }
 
     #[test]
@@ -2469,7 +2548,7 @@ mod tests {
     fn send_editor_insets_respect_line_height_and_rounded_corners() {
         let regular = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(240.0, 68.0));
         let text = send_text_bounds(regular, 8, 16.0);
-        assert_eq!(text.left_top(), egui::pos2(12.0, 10.0));
+        assert_eq!(text.left_top(), egui::pos2(9.0, 10.0));
         assert_eq!(text.height(), 48.0);
 
         let compact = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(110.0, 28.0));
@@ -2478,6 +2557,122 @@ mod tests {
         let text = send_text_bounds(compact, radius, large_line_height);
         assert_eq!(text.height(), large_line_height);
         assert!(text.left() + text.top() >= f32::from(radius) + 2.0);
+    }
+
+    #[test]
+    fn invalid_send_text_keeps_the_editor_size_and_uses_the_header() {
+        for height in [65., 120.] {
+            let ctx = egui::Context::default();
+            crate::setup_custom_fonts(&ctx);
+            let theme = ThemeConfig::default();
+            let (tx, _notices) = flume::unbounded();
+            let mut terminal = Terminal {
+                tx_display_mode: DisplayMode::Hex,
+                ..Default::default()
+            };
+            let mut draw = |text: &str| {
+                terminal.tx_text = text.to_owned();
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(520., height),
+                    )),
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    controls::apply_theme(ui, &theme);
+                    terminal.send(ui, &theme, &tx);
+                });
+                output.textures_delta.clear();
+                output
+            };
+            let editor = |output: &egui::FullOutput, text| {
+                let bounds = visible_text(output, text).unwrap();
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Rect(rect)
+                            if rect.fill == theme.widget_bg_color
+                                && rect.rect.contains_rect(bounds) =>
+                        {
+                            Some(rect.rect)
+                        }
+                        _ => None,
+                    })
+                    .expect("send editor background")
+            };
+            let valid = draw("01 02");
+            let invalid = draw("01 ZZ");
+            let bounds = editor(&invalid, "01 ZZ");
+            assert_eq!(editor(&valid, "01 02"), bounds);
+            if height > 72. {
+                let title = visible_text(&invalid, "数据发送").unwrap();
+                let hint = visible_text(&invalid, "包含无效的 HEX 字符").unwrap();
+                let format = visible_text(&invalid, "UTF-8").unwrap();
+                assert!(title.right() < hint.left());
+                assert!(hint.right() < format.left());
+                assert!(hint.bottom() < bounds.top());
+                assert!(visible_text(&valid, "包含无效的 HEX 字符").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn send_editor_paints_text_close_to_the_edge_and_highlights_the_selection() {
+        let ctx = egui::Context::default();
+        crate::setup_custom_fonts(&ctx);
+        let theme = ThemeConfig::default();
+        let (tx, _notices) = flume::unbounded();
+        let text = "asdsaasa";
+        let mut terminal = Terminal {
+            tx_text: text.into(),
+            ..Default::default()
+        };
+        let mut draw =
+            |events| draw_key_frame(&ctx, &theme, events, |ui| terminal.send(ui, &theme, &tx));
+        let frame = draw(vec![]);
+        let label = visible_text(&frame, text).expect("send editor text");
+        let editor = frame
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect)
+                    if rect.fill == theme.widget_bg_color && rect.rect.contains_rect(label) =>
+                {
+                    Some(rect.rect)
+                }
+                _ => None,
+            })
+            .expect("send editor background");
+        let inset = label.left() - editor.left();
+        assert!((8. ..=11.).contains(&inset), "{inset}");
+        let pos = label.center();
+        for pressed in [true, false] {
+            draw(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+        }
+        let selected = draw(vec![egui::Event::Key {
+            key: egui::Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND,
+        }]);
+        let fill = ctx.global_style().visuals.selection.bg_fill;
+        assert_ne!(fill, controls::menu_selection_fill(&theme));
+        assert!(selected.shapes.iter().any(|shape| matches!(
+            &shape.shape,
+            egui::Shape::Text(label) if label.galley.job.text == text
+                && label.galley.rows[0].visuals.mesh.vertices.iter().any(|vertex| vertex.color == fill)
+        )));
     }
 
     #[test]

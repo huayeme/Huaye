@@ -85,6 +85,26 @@ fn setup_custom_fonts(ctx: &egui::Context) {
         vec.push("harmony".to_owned());
     }
 
+    let titles = fonts.families[&egui::FontFamily::Proportional].clone();
+    #[cfg(windows)]
+    let titles = {
+        static BOLD: std::sync::OnceLock<Option<std::sync::Arc<egui::FontData>>> =
+            std::sync::OnceLock::new();
+        let bold = BOLD.get_or_init(|| {
+            let windows = std::path::PathBuf::from(std::env::var_os("SystemRoot")?);
+            let bytes = std::fs::read(windows.join("Fonts/msyhbd.ttc")).ok()?;
+            Some(egui::FontData::from_owned(bytes).into())
+        });
+        let mut titles = titles;
+        if let Some(data) = bold {
+            fonts.font_data.insert("yahei-bold".into(), data.clone());
+            titles.insert(0, "yahei-bold".into());
+        }
+        titles
+    };
+    fonts
+        .families
+        .insert(components::controls::window_title_family(), titles);
     ctx.set_fonts(fonts);
 }
 

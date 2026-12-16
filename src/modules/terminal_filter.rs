@@ -158,21 +158,24 @@ impl Pattern {
         controls::field(ui, t, controls::singleline(&mut self.value, t, Some(hint)))
     }
 
-    fn kind_menu(&mut self, ui: &mut egui::Ui) -> bool {
+    fn kind_menu(&mut self, ui: &mut egui::Ui, t: &ThemeConfig) -> bool {
         let before = self.kind;
-        egui::ComboBox::from_id_salt("kind")
-            .width(controls::COMPACT_SELECT_WIDTH)
-            .selected_text(self.kind.label())
-            .icon(controls::chevron)
-            .show_ui(ui, |ui| {
+        controls::combo_box(
+            ui,
+            t,
+            "kind",
+            controls::COMPACT_SELECT_WIDTH,
+            self.kind.label(),
+            |ui| {
                 for kind in MatchKind::ALL {
                     ui.selectable_value(&mut self.kind, kind, kind.label());
                 }
-            });
+            },
+        );
         self.kind != before
     }
 
-    fn update(&mut self, ui: &mut egui::Ui, t: &ThemeConfig, changed: bool) {
+    fn update(&mut self, changed: bool) {
         if changed {
             match self.kind.compile(&self.value) {
                 Ok(matcher) => {
@@ -184,12 +187,6 @@ impl Pattern {
                     self.error = Some(error);
                 }
             }
-        }
-        if let Some(error) = &self.error {
-            ui.add(
-                egui::Label::new(controls::secondary(t, error).color(t.btn_close_bg)).truncate(),
-            )
-            .on_hover_text(error);
         }
     }
 }
@@ -309,7 +306,7 @@ impl TerminalFilters {
             .horizontal(|ui| {
                 ui.label(controls::title(t, "搜索内容"));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    self.search.kind_menu(ui)
+                    self.search.kind_menu(ui, t)
                 })
                 .inner
             })
@@ -324,24 +321,26 @@ impl TerminalFilters {
             edit.scroll_to_me(None);
         }
         let changed = edit.changed() || kind_changed;
-        self.search.update(ui, t, changed);
+        self.search.update(changed);
         if changed {
             self.invalidate_patterns();
             self.first_hit_pending = true;
             self.selected = None;
             self.jump_to = None;
         }
-        ui.horizontal(|ui| {
-            let number = self.selected.map_or(0, |index| index + 1);
-            let extra = if self.search_truncated { "+" } else { "" };
-            let status = if self.search.value.is_empty() {
-                "搜索仅高亮匹配内容".to_owned()
-            } else if self.hits.is_empty() {
-                "未找到匹配项".to_owned()
-            } else {
-                format!("第 {number} 项，共 {}{extra} 项", self.hits.len())
-            };
-            ui.label(controls::secondary(t, status));
+        let status = ui.horizontal(|ui| {
+            if self.search.error.is_none() {
+                let number = self.selected.map_or(0, |index| index + 1);
+                let extra = if self.search_truncated { "+" } else { "" };
+                let status = if self.search.value.is_empty() {
+                    "搜索仅高亮匹配内容".to_owned()
+                } else if self.hits.is_empty() {
+                    "未找到匹配项".to_owned()
+                } else {
+                    format!("第 {number} 项，共 {}{extra} 项", self.hits.len())
+                };
+                ui.label(controls::secondary(t, status));
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_enabled_ui(!self.hits.is_empty(), |ui| {
                     if controls::tool(ui, t, Icon::Down, "下一个匹配 (Enter)", None).clicked()
@@ -353,8 +352,15 @@ impl TerminalFilters {
                         self.navigate(false);
                     }
                 });
-            });
+                ui.available_rect_before_wrap().x_range()
+            })
+            .inner
         });
+        if let Some(error) = &self.search.error {
+            let rect = egui::Rect::from_x_y_ranges(status.inner, status.response.rect.y_range());
+            controls::validation_hint(ui, t, rect, error);
+            edit.on_hover_text(error);
+        }
         ui.add_space(3.);
         ui.separator();
         ui.add_space(3.);
@@ -396,28 +402,28 @@ impl TerminalFilters {
                     .inner_margin(egui::Margin::symmetric(8, 6))
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 4.;
-                        let (before, kind_changed) = ui
-                            .horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 5.;
-                                let (dot, _) = ui.allocate_exact_size(
-                                    egui::Vec2::splat(14.),
-                                    egui::Sense::hover(),
-                                );
-                                ui.painter()
-                                    .circle_filled(dot.center(), 4., rule_color(index));
-                                let before = rule.exclude;
-                                egui::ComboBox::from_id_salt("rule-operation")
-                                    .width(controls::COMPACT_SELECT_WIDTH)
-                                    .selected_text(if rule.exclude { "排除" } else { "包含" })
-                                    .icon(controls::chevron)
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(&mut rule.exclude, false, "包含");
-                                        ui.selectable_value(&mut rule.exclude, true, "排除");
-                                    });
-                                let changed = rule.pattern.kind_menu(ui);
-                                (before, changed)
-                            })
-                            .inner;
+                        let header = ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.;
+                            let (dot, _) = ui
+                                .allocate_exact_size(egui::Vec2::splat(14.), egui::Sense::hover());
+                            ui.painter()
+                                .circle_filled(dot.center(), 4., rule_color(index));
+                            let before = rule.exclude;
+                            controls::combo_box(
+                                ui,
+                                t,
+                                "rule-operation",
+                                controls::COMPACT_SELECT_WIDTH,
+                                if rule.exclude { "排除" } else { "包含" },
+                                |ui| {
+                                    ui.selectable_value(&mut rule.exclude, false, "包含");
+                                    ui.selectable_value(&mut rule.exclude, true, "排除");
+                                },
+                            );
+                            let changed = rule.pattern.kind_menu(ui, t);
+                            (before, changed, ui.available_rect_before_wrap().x_range())
+                        });
+                        let (before, kind_changed, hint_range) = header.inner;
                         let edit = ui
                             .horizontal(|ui| {
                                 let edit_width = (ui.available_width()
@@ -443,7 +449,21 @@ impl TerminalFilters {
                             edit.scroll_to_me(None);
                         }
                         let changed = edit.changed() || kind_changed;
-                        rule.pattern.update(ui, t, changed);
+                        rule.pattern.update(changed);
+                        if let Some(error) = &rule.pattern.error {
+                            let rect = egui::Rect::from_x_y_ranges(
+                                hint_range,
+                                header.response.rect.y_range(),
+                            );
+                            controls::validation_hint(ui, t, rect, error);
+                            ui.painter().rect_stroke(
+                                edit.rect,
+                                t.control_radius(edit.rect.size()),
+                                egui::Stroke::new(1., t.btn_close_bg),
+                                egui::StrokeKind::Inside,
+                            );
+                            edit.on_hover_text(error);
+                        }
                         rules_changed |= changed || before != rule.exclude;
                     });
             });
@@ -769,7 +789,7 @@ impl TerminalFilters {
                     highlights.extend(
                         raw.into_iter()
                             .filter_map(|range| line.display_range(range))
-                            .map(|range| (range, rule_color(index).gamma_multiply(0.46))),
+                            .map(|range| (range, rule_color(index).gamma_multiply(0.16))),
                     );
                 }
             }
@@ -784,7 +804,7 @@ impl TerminalFilters {
                     .take_while(|bytes| bytes.start <= view.end)
                     .filter_map(|bytes| line.display_range(bytes.clone()))
                     .take(MAX_ROW_HIGHLIGHTS)
-                    .map(|range| (range, t.logo_color.gamma_multiply(0.36))),
+                    .map(|range| (range, t.logo_color.gamma_multiply(0.12))),
             );
         }
         if let Some(hit) = self.selected.and_then(|index| self.hits.get(index)) {
@@ -798,7 +818,12 @@ impl TerminalFilters {
                     }
                 });
                 if let Some(range) = range {
-                    highlights.push((range, t.logo_color.gamma_multiply(0.68)));
+                    let background = if range.is_empty() {
+                        t.logo_color
+                    } else {
+                        t.logo_color.gamma_multiply(0.24)
+                    };
+                    highlights.push((range, background));
                 }
             }
         }
@@ -827,7 +852,11 @@ impl TerminalFilters {
                 0.,
                 egui::TextFormat {
                     font_id: font.clone(),
-                    color: foreground,
+                    color: if background == egui::Color32::TRANSPARENT {
+                        foreground
+                    } else {
+                        t.text_color
+                    },
                     background,
                     ..Default::default()
                 },

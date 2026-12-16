@@ -228,6 +228,41 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
+fn fade_floating_layers(ctx: &egui::Context, opacity: f32) {
+    if opacity >= 1. {
+        return;
+    }
+    // Floating Areas have their own painters. The main layer already fades its content
+    // and draws the window outline separately.
+    let layers = ctx.memory(|memory| memory.areas().visible_layer_ids());
+    ctx.graphics_mut(|graphics| {
+        for layer in layers
+            .into_iter()
+            .filter(|id| id.order > egui::Order::Background)
+        {
+            if let Some(paint) = graphics.get_mut(layer) {
+                for index in 0..paint.next_idx().0 {
+                    let index = egui::layers::ShapeIdx(index);
+                    if opacity == 0. {
+                        paint.reset_shape(index);
+                    } else {
+                        paint.mutate_shape(index, |clipped| {
+                            eframe::epaint::shape_transform::adjust_colors(
+                                &mut clipped.shape,
+                                move |color| {
+                                    if *color != egui::Color32::PLACEHOLDER {
+                                        *color = color.gamma_multiply(opacity);
+                                    }
+                                },
+                            );
+                        });
+                    }
+                }
+            }
+        }
+    });
+}
+
 fn minimum_window_size(work_area: egui::Vec2) -> egui::Vec2 {
     (egui::vec2(MIN_VISUAL_WIDTH, MIN_VISUAL_HEIGHT) + egui::Vec2::splat(2. * SHADOW_MARGIN))
         .min(work_area)
@@ -659,6 +694,7 @@ impl eframe::App for MyApp {
 
                     if title_interact.drag_stopped() {
                         self.is_dragging_window = false;
+                        ctx.request_repaint();
                     }
 
                     let center_y = title_bar_rect.center().y;
@@ -670,15 +706,6 @@ impl eframe::App for MyApp {
                         let logo_center =
                             egui::pos2(title_bar_rect.min.x + spacing_px + logo_outer_r, center_y);
 
-                        Icon::Brand.paint(
-                            painter,
-                            logo_center,
-                            title_h_f32 * 0.60,
-                            fade_color(egui::Color32::WHITE),
-                        );
-
-                        let dynamic_title_font_size =
-                            (title_h_f32 * LOGO_OUTER_RATIO * TITLE_FONT_RATIO).round();
                         let text_start_x = logo_center.x + logo_outer_r + spacing_px;
 
                         let btn_spacing = title_h_f32 * BTN_SPACING_RATIO;
@@ -689,19 +716,28 @@ impl eframe::App for MyApp {
                         let tools_right = divider_x - 8.;
                         let name = painter.layout_no_wrap(
                             "Comet".to_owned(),
-                            egui::FontId::proportional(dynamic_title_font_size),
+                            controls::window_title_font(theme),
                             text_color,
                         );
                         let name_width = name.size().x + 24.;
                         let show_name = tools_right - text_start_x >= TITLE_COMPACT_WIDTH + name_width;
+                        let logo_color = fade_color(egui::Color32::WHITE);
                         if show_name {
-                            controls::paint_centered_text(
+                            let name_center_y = controls::paint_centered_text(
                                 painter,
                                 egui::pos2(text_start_x, center_y),
                                 egui::Align::Min,
                                 name,
                                 text_color,
                             );
+                            Icon::Brand.paint_for_label(
+                                painter,
+                                egui::pos2(logo_center.x, name_center_y),
+                                title_h_f32 * 0.60,
+                                logo_color,
+                            );
+                        } else {
+                            Icon::Brand.paint(painter, logo_center, title_h_f32 * 0.60, logo_color);
                         }
                         let tools = egui::Rect::from_min_max(
                             egui::pos2(text_start_x + if show_name { name_width } else { 0. }, title_bar_rect.top()),
@@ -864,6 +900,7 @@ impl eframe::App for MyApp {
                 if pointer_on_window && !is_hovering_buttons && !is_hovering_resize_edge {
                     if title_interact.drag_started() {
                         self.is_dragging_window = true;
+                        ctx.request_repaint();
                     }
                     if title_interact.dragged() {
                         ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
@@ -1040,7 +1077,7 @@ impl eframe::App for MyApp {
                     );
                 }
 
-                if self.settings_open && ui_alpha_factor > UI_FADE_THRESHOLD {
+                if self.settings_open {
                     ui.painter().rect_filled(
                         absolute_window_rect,
                         actual_corner_radius_u8,
@@ -1140,22 +1177,14 @@ impl eframe::App for MyApp {
                                         } else {
                                             (Icon::Success, theme.btn_max_bg)
                                         };
-                                        ui.horizontal(|ui| {
-                                            let (rect, _) = ui.allocate_exact_size(
-                                                egui::Vec2::splat(20.0),
-                                                egui::Sense::hover(),
-                                            );
-                                            icon.paint(
-                                                ui.painter(),
-                                                rect.center(),
-                                                20.0,
-                                                icon_color.gamma_multiply(item_alpha),
-                                            );
-                                            ui.label(
-                                                egui::RichText::new(&toast.text)
-                                                    .color(color),
-                                            );
-                                        });
+                                        controls::icon_label(
+                                            ui,
+                                            icon,
+                                            20.,
+                                            icon_color.gamma_multiply(item_alpha),
+                                            egui::RichText::new(&toast.text).color(color),
+                                            egui::TextWrapMode::Wrap,
+                                        );
                                     }
                                 });
                         });
@@ -1172,6 +1201,7 @@ impl eframe::App for MyApp {
                     }
                 }
             });
+        fade_floating_layers(ctx, ui_alpha_factor);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -1212,6 +1242,84 @@ impl eframe::App for MyApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peek_fades_combo_menus_dialogs_and_tooltips_with_the_main_content() {
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|style| style.animation_time = 0.);
+        let theme = ThemeConfig::default();
+        let outline = egui::Color32::from_gray(103);
+        let dialog_fill = egui::Color32::from_gray(173);
+        let tooltip_fill = egui::Color32::from_gray(183);
+        let mut combo_id: Option<egui::Id> = None;
+        let mut render = |opacity| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                controls::apply_theme(ui, &theme);
+                ui.painter().rect_filled(ui.max_rect(), 0., outline);
+                ui.set_opacity(opacity);
+                let selection_fill = ui.visuals().selection.bg_fill;
+                assert_ne!(selection_fill, controls::menu_selection_fill(&theme));
+                assert_eq!(ui.visuals().selection.stroke.color, theme.text_color);
+                if let Some(id) = combo_id {
+                    egui::Popup::open_id(ui.ctx(), id.with("popup"));
+                }
+                let combo = controls::combo_box(ui, &theme, "peek-combo", 100., "数据位", |ui| {
+                    let _ = ui.selectable_label(true, "8");
+                });
+                combo_id = Some(combo.response.id);
+                controls::modal(egui::Id::unique("peek-dialog"), &theme)
+                    .frame(egui::Frame::NONE.fill(dialog_fill))
+                    .show(ui.ctx(), |ui| ui.label("对话框"));
+                let tooltip_id = egui::Id::unique("peek-tooltip");
+                egui::Popup::new(
+                    tooltip_id,
+                    ctx.clone(),
+                    egui::pos2(220., 50.),
+                    ui.layer_id(),
+                )
+                .kind(egui::PopupKind::Tooltip)
+                .frame(egui::Frame::NONE.fill(tooltip_fill))
+                .show(|ui| ui.label("悬停提示"));
+                fade_floating_layers(ui.ctx(), opacity);
+            });
+            output.textures_delta.clear();
+            output
+        };
+        let fills = |output: &egui::FullOutput| {
+            output
+                .shapes
+                .iter()
+                .flat_map(|shape| match &shape.shape {
+                    egui::Shape::Vec(children) => children.as_slice(),
+                    shape => std::slice::from_ref(shape),
+                })
+                .filter_map(|shape| match shape {
+                    egui::Shape::Rect(rect) if rect.fill.a() > 0 => Some(rect.fill),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        render(1.);
+        render(1.);
+        let opaque = fills(&render(1.));
+        let faded = fills(&render(0.5));
+        let hidden = fills(&render(0.));
+        for color in [
+            theme.widget_bg_color,
+            controls::menu_selection_fill(&theme),
+            dialog_fill,
+            tooltip_fill,
+        ] {
+            assert!(opaque.contains(&color), "opaque {color:?}: {opaque:?}");
+            assert!(
+                faded.contains(&color.gamma_multiply(0.5)),
+                "faded {color:?}: {faded:?}"
+            );
+            assert!(!faded.contains(&color));
+        }
+        assert!(faded.contains(&outline));
+        assert_eq!(hidden, [outline]);
+    }
 
     #[test]
     fn startup_window_uses_the_workbench_minimum_and_scales_on_larger_monitors() {

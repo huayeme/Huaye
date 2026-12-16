@@ -9,6 +9,7 @@ use std::sync::Mutex;
 const CONFIG_FILE: &str = "comet_config.json";
 const LEGACY_CONFIG_FILE: &str = "huaye_config.json";
 const MAX_CONFIG_BYTES: u64 = 2 * 1024 * 1024;
+pub const DEFAULT_CAPTURE_DIRECTORY: &str = "data";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DisplayMode {
@@ -68,7 +69,7 @@ impl CapturePreferences {
 
     pub fn prepare_directory(&self) -> io::Result<PathBuf> {
         if self.uses_default_directory() {
-            portable_subdirectory("captures")
+            portable_subdirectory(DEFAULT_CAPTURE_DIRECTORY)
         } else {
             explicit_path(&self.directory)
         }
@@ -79,7 +80,7 @@ impl CapturePreferences {
     }
 
     pub fn default_directory() -> io::Result<PathBuf> {
-        let path = program_directory()?.join("captures");
+        let path = program_directory()?.join(DEFAULT_CAPTURE_DIRECTORY);
         Ok(resolve_portable_path(&path).ok().flatten().unwrap_or(path))
     }
 }
@@ -230,18 +231,27 @@ impl AppConfig {
             config.capture_preferences.segment_duration_minutes = defaults.segment_duration_minutes;
         }
         let new_stock_theme = ThemeConfig::default();
-        let old_radii = (config.theme.ui_rounding, config.theme.corner_proportion);
+        let radii = (config.theme.ui_rounding, config.theme.corner_proportion);
+        let current_radii = (
+            new_stock_theme.ui_rounding,
+            new_stock_theme.corner_proportion,
+        );
 
         // 只更新与往版预设完全相同的样式，保留自定义主题和窗口行为。
-        if [(12, 0.60), (20, 0.92)].contains(&old_radii)
-            && config.theme
-                == (ThemeConfig {
-                    ui_rounding: old_radii.0,
-                    corner_proportion: old_radii.1,
-                    ..new_stock_theme.clone()
-                })
-        {
-            config.theme = new_stock_theme;
+        if [current_radii, (12, 0.60), (20, 0.92)].contains(&radii) {
+            let stock_with_saved_radii = ThemeConfig {
+                ui_rounding: radii.0,
+                corner_proportion: radii.1,
+                ..new_stock_theme.clone()
+            };
+            let previous_stock = ThemeConfig {
+                bg_color: egui::Color32::from_rgb(243, 245, 249),
+                widget_bg_color: egui::Color32::from_rgb(241, 244, 249),
+                ..stock_with_saved_radii.clone()
+            };
+            if config.theme == stock_with_saved_radii || config.theme == previous_stock {
+                config.theme = new_stock_theme;
+            }
         }
 
         Ok(config)
@@ -378,14 +388,14 @@ mod tests {
 
     #[test]
     fn capture_directory_accepts_pasted_absolute_and_portable_relative_paths() {
-        let mut preferences = CapturePreferences {
-            directory: "保存记录".into(),
-            ..CapturePreferences::default()
-        };
-        assert_eq!(
-            preferences.prepare_directory().unwrap(),
-            program_directory().unwrap().join("保存记录")
-        );
+        let mut preferences = CapturePreferences::default();
+        for directory in ["保存记录", "captures"] {
+            preferences.directory = directory.into();
+            assert_eq!(
+                preferences.prepare_directory().unwrap(),
+                program_directory().unwrap().join(directory)
+            );
+        }
 
         let absolute = std::env::temp_dir().join("Comet 串口");
         preferences.directory = format!("  \"{}\"  ", absolute.display());
@@ -393,20 +403,27 @@ mod tests {
     }
 
     #[test]
-    fn saved_stock_radii_use_current_defaults_without_resetting_window_behavior() {
-        for (ui_rounding, corner_proportion) in [(12, 0.60), (20, 0.92)] {
+    fn saved_stock_themes_use_current_defaults_without_resetting_window_behavior() {
+        let defaults = ThemeConfig::default();
+        for (ui_rounding, corner_proportion) in [
+            (defaults.ui_rounding, defaults.corner_proportion),
+            (12, 0.60),
+            (20, 0.92),
+        ] {
             let old = AppConfig {
                 theme: ThemeConfig {
+                    bg_color: egui::Color32::from_rgb(243, 245, 249),
+                    widget_bg_color: egui::Color32::from_rgb(241, 244, 249),
                     ui_rounding,
                     corner_proportion,
-                    ..ThemeConfig::default()
+                    ..defaults.clone()
                 },
                 drag_transparent_enabled: false,
                 ..AppConfig::default()
             };
             let json = serde_json::to_string(&old).unwrap();
             let saved = AppConfig::from_saved_json(&json).unwrap();
-            assert!(saved.theme == ThemeConfig::default());
+            assert!(saved.theme == defaults);
             assert!(!saved.drag_transparent_enabled);
         }
     }
@@ -416,6 +433,8 @@ mod tests {
         let mut old = AppConfig::default();
         old.theme.ui_rounding = 20;
         old.theme.corner_proportion = 0.92;
+        old.theme.bg_color = egui::Color32::from_rgb(243, 245, 249);
+        old.theme.widget_bg_color = egui::Color32::from_rgb(241, 244, 249);
         old.theme.body_font_size = 19;
         let json = serde_json::to_string(&old).unwrap();
         let saved = AppConfig::from_saved_json(&json).unwrap();

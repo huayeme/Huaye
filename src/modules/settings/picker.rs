@@ -72,7 +72,7 @@ pub(super) fn choose(
                 }
             }
             if let Some(folder) = folder {
-                // A new portable captures directory may not exist yet. Start at its parent.
+                // The default save directory may not exist yet. Start at its parent.
                 let folder = folder.ancestors().find(|candidate| candidate.is_dir());
                 if let Some(folder) = folder {
                     let readable_path = folder.to_str().map(|_| super::display_path(folder));

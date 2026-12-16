@@ -54,13 +54,30 @@ svg_icons! {
     Warning => "mingcute/alert.svg",
 }
 
+#[derive(Clone)]
+struct IconTexture {
+    handle: TextureHandle,
+    ink_center_y: f32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Placement {
+    Rounded,
+    Caption,
+    Label,
+}
+
 impl Icon {
     pub fn paint(self, painter: &Painter, center: Pos2, size: f32, color: Color32) {
-        self.paint_svg(painter, center, size, color, false);
+        self.paint_svg(painter, center, size, color, Placement::Rounded);
     }
 
     pub fn paint_on_pixel_center(self, painter: &Painter, center: Pos2, size: f32, color: Color32) {
-        self.paint_svg(painter, center, size, color, true);
+        self.paint_svg(painter, center, size, color, Placement::Caption);
+    }
+
+    pub fn paint_for_label(self, painter: &Painter, center: Pos2, size: f32, color: Color32) {
+        self.paint_svg(painter, center, size, color, Placement::Label);
     }
 
     fn paint_svg(
@@ -69,29 +86,44 @@ impl Icon {
         center: Pos2,
         size: f32,
         color: Color32,
-        pixel_centered: bool,
+        placement: Placement,
     ) {
         let scale = painter.pixels_per_point();
         let pixels = (size * scale).round().clamp(1.0, 256.0) as u32;
+        let pixel_centered = placement == Placement::Caption;
         // An even-sized SVG needs half a pixel of padding on each side to keep its center
         // on the same pixel as an odd-sized SVG when the hover animation changes size.
         let canvas = if pixel_centered { pixels | 1 } else { pixels };
         let ctx = painter.ctx();
         let id = Id::unique(("svg-icon", self, pixels, pixel_centered));
-        let texture = ctx.data(|data| data.get_temp::<TextureHandle>(id));
+        let texture = ctx.data(|data| data.get_temp::<IconTexture>(id));
         let texture = texture.unwrap_or_else(|| {
-            let texture = ctx.load_texture(
-                format!("{self:?}-{pixels}-{pixel_centered}"),
-                self.rasterize(pixels, canvas, pixel_centered),
-                TextureOptions::LINEAR,
-            );
+            let image = self.rasterize(pixels, canvas, pixel_centered);
+            let ink_center_y = ink_center_y(&image);
+            let texture = IconTexture {
+                handle: ctx.load_texture(
+                    format!("{self:?}-{pixels}-{pixel_centered}"),
+                    image,
+                    TextureOptions::LINEAR,
+                ),
+                ink_center_y,
+            };
             ctx.data_mut(|data| data.insert_temp(id, texture.clone()));
             texture
         });
-        let rect = Rect::from_center_size(center, Vec2::splat(canvas as f32 / scale));
+        let size = Vec2::splat(canvas as f32 / scale);
+        let rect = if placement == Placement::Label {
+            // Match the text's painted center after pixel snapping. The SVG canvas can
+            // contain different amounts of empty space above and below its visible pixels.
+            let x = (center.x - size.x * 0.5).round_to_pixels(scale);
+            let y = center.y - texture.ink_center_y / scale;
+            Rect::from_min_size(Pos2::new(x, y), size)
+        } else {
+            Rect::from_center_size(center, size).round_to_pixels(scale)
+        };
         painter.image(
-            texture.id(),
-            rect.round_to_pixels(scale),
+            texture.handle.id(),
+            rect,
             Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
             color,
         );
@@ -157,6 +189,20 @@ impl Icon {
     }
 }
 
+fn ink_center_y(image: &ColorImage) -> f32 {
+    let mut rows = image
+        .pixels()
+        .chunks_exact(image.resolution()[0])
+        .enumerate()
+        .filter(|(_, row)| row.iter().any(|pixel| pixel.a() > 24));
+    if let Some((first, _)) = rows.next() {
+        let last = rows.next_back().map_or(first, |(index, _)| index);
+        (first + last + 1) as f32 * 0.5
+    } else {
+        image.resolution()[1] as f32 * 0.5
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -172,6 +218,63 @@ mod tests {
                     "{icon:?}"
                 );
                 assert_eq!(image.pixels()[0].a(), 0, "{icon:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn labeled_icons_share_the_painted_text_center_at_each_scale() {
+        for scale in [1., 1.25, 1.5] {
+            let ctx = egui::Context::default();
+            crate::setup_custom_fonts(&ctx);
+            for (icon, label) in [
+                (Icon::Command, "命令"),
+                (Icon::Settings, "设置"),
+                (Icon::Send, "数据发送"),
+            ] {
+                let mut input = egui::RawInput::default();
+                input
+                    .viewports
+                    .get_mut(&egui::ViewportId::ROOT)
+                    .unwrap()
+                    .native_pixels_per_point = Some(scale);
+                let mut output = ctx.run_ui(input, |ui| {
+                    let color = Color32::BLACK;
+                    let center_y = super::super::controls::centered_label(
+                        ui.painter(),
+                        Pos2::new(48.3, 19.2),
+                        egui::Align::Min,
+                        label,
+                        egui::FontId::proportional(14.),
+                        color,
+                    );
+                    icon.paint_for_label(ui.painter(), Pos2::new(30.3, center_y), 17., color);
+                });
+                output.textures_delta.clear();
+                let text_y = output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) => {
+                            Some(text.pos.y + text.galley.mesh_bounds.center().y)
+                        }
+                        _ => None,
+                    })
+                    .expect("painted caption");
+                let top = output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Mesh(mesh) => Some(mesh.calc_bounds().top()),
+                        _ => None,
+                    })
+                    .expect("painted icon");
+                let pixels = (17_f32 * scale).round() as u32;
+                let ink_y = top + ink_center_y(&icon.rasterize(pixels, pixels, false)) / scale;
+                assert!(
+                    (ink_y - text_y).abs() < 0.01,
+                    "{icon:?} at {scale}: {ink_y} vs {text_y}"
+                );
             }
         }
     }

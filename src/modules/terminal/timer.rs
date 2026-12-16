@@ -375,7 +375,7 @@ impl Terminal {
             let size = ctx.content_rect().size();
             ui.set_width((size.x - 64.).clamp(236., 450.));
             ui.horizontal(|ui| {
-                controls::heading(ui, t, Icon::Clock, title);
+                controls::dialog_heading(ui, t, Icon::Clock, title);
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                     if controls::tool(ui, t, Icon::Close, "关闭", None).clicked() {
                         ui.close();
@@ -559,17 +559,20 @@ fn edit_fields(
         controls::singleline(&mut config.name, t, Some("选填")).char_limit(48),
     );
     ui.horizontal_wrapped(|ui| {
-        egui::ComboBox::from_id_salt("timer-format")
-            .width(controls::COMPACT_SELECT_WIDTH)
-            .selected_text(format_label(config.format))
-            .icon(controls::chevron)
-            .show_ui(ui, |ui| {
+        controls::combo_box(
+            ui,
+            t,
+            "timer-format",
+            controls::COMPACT_SELECT_WIDTH,
+            format_label(config.format),
+            |ui| {
                 ui.selectable_value(&mut config.format, DisplayMode::Ascii, "UTF-8");
                 ui.selectable_value(&mut config.format, DisplayMode::Hex, "HEX");
-            });
+            },
+        );
         ui.checkbox(&mut config.crlf, controls::field_label(t, "追加 CRLF"));
     });
-    ui.horizontal(|ui| {
+    let content_header = ui.horizontal(|ui| {
         ui.label(controls::field_label(t, "发送内容"));
         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
             if ui
@@ -585,21 +588,28 @@ fn edit_fields(
                 config.format = draft_format;
                 config.crlf = draft_crlf;
             }
-        });
+            ui.available_rect_before_wrap().x_range()
+        })
+        .inner
     });
     let hint = if config.format == DisplayMode::Hex {
         "例如 01 03 FF"
     } else {
         "输入要发送的 UTF-8 文本"
     };
-    controls::field(
+    let content = controls::field(
         ui,
         t,
         controls::multiline(&mut config.content, t, hint).desired_rows(4),
     );
     if !config.content.is_empty() {
         if let Err(error) = Terminal::validate_payload(&config.content, config.format) {
-            ui.label(controls::secondary(t, error).color(t.btn_close_bg));
+            let rect = egui::Rect::from_x_y_ranges(
+                content_header.inner,
+                content_header.response.rect.y_range(),
+            );
+            controls::validation_hint(ui, t, rect, error);
+            content.on_hover_text(error);
         }
     }
     let width = (ui.available_width() * 0.57).min(152.);

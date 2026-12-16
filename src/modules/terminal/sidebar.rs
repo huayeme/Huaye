@@ -132,14 +132,8 @@ impl Terminal {
                 t.text_color
             };
             let size = (rect.width() - 2.).clamp(1., 17.);
-            icon.paint(
-                &painter,
-                center - vec2(if labeled { 17. } else { 0. }, 0.),
-                size,
-                color,
-            );
             if labeled {
-                controls::centered_label(
+                let center_y = controls::centered_label(
                     &painter,
                     center + vec2(11., 0.),
                     Align::Center,
@@ -147,6 +141,9 @@ impl Terminal {
                     controls::body_font(t),
                     color,
                 );
+                icon.paint_for_label(&painter, pos2(center.x - 17., center_y), size, color);
+            } else {
+                icon.paint(&painter, center, size, color);
             }
             if ongoing {
                 painter.circle_filled(

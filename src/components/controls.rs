@@ -9,7 +9,18 @@ use egui::{
 pub const SCROLL_INSET: i8 = 8;
 pub const COMPACT_SELECT_WIDTH: f32 = 80.;
 pub const SWITCH_ROW_HEIGHT: f32 = 24.;
+pub const SWITCH_WIDTH: f32 = 30.;
+pub const FORMAT_WIDTH: f32 = 116.;
 const FIELD_PADDING: egui::Margin = egui::Margin::symmetric(9, 6);
+
+pub fn window_title_family() -> egui::FontFamily {
+    egui::FontFamily::Name("window-title".into())
+}
+
+// 窗口标题使用粗体，面板标题、控件和说明沿用工作台的常规字重。
+pub fn window_title_font(t: &ThemeConfig) -> FontId {
+    FontId::new(heading_font(t).size + 1., window_title_family())
+}
 
 pub fn body_font(t: &ThemeConfig) -> FontId {
     FontId::proportional(t.body_font_size as f32)
@@ -19,8 +30,14 @@ fn secondary_font(t: &ThemeConfig) -> FontId {
     FontId::proportional(t.body_font_size.saturating_sub(1).max(1) as f32)
 }
 
-fn heading_font(t: &ThemeConfig) -> FontId {
-    FontId::proportional(t.heading_font_size as f32)
+pub fn heading_font(t: &ThemeConfig) -> FontId {
+    FontId::proportional(t.heading_font_size.max(t.body_font_size + 2) as f32)
+}
+
+pub fn window_title(t: &ThemeConfig, text: impl Into<String>) -> RichText {
+    RichText::new(text)
+        .font(window_title_font(t))
+        .color(t.text_color)
 }
 
 pub fn title(t: &ThemeConfig, text: impl Into<String>) -> RichText {
@@ -45,6 +62,69 @@ pub fn line(t: &ThemeConfig) -> Stroke {
     Stroke::new(1.0, t.text_color.gamma_multiply(0.10))
 }
 
+pub fn field_line(t: &ThemeConfig) -> Stroke {
+    Stroke::new(1.0, t.text_color.gamma_multiply(0.14))
+}
+
+pub fn menu_selection_fill(t: &ThemeConfig) -> Color32 {
+    t.widget_bg_color
+        .to_opaque()
+        .lerp_to_gamma(t.text_color.to_opaque(), 0.08)
+}
+
+pub fn dropdown_menu_style(t: &ThemeConfig) -> egui::style::StyleModifier {
+    let surface = t.widget_bg_color.to_opaque();
+    let highlight = menu_selection_fill(t);
+    egui::style::StyleModifier::new(move |style| {
+        let visuals = &mut style.visuals;
+        visuals.window_fill = surface;
+        visuals.selection.bg_fill = highlight;
+        for (widget, fill) in [
+            (&mut visuals.widgets.inactive, surface),
+            (&mut visuals.widgets.hovered, highlight),
+            (&mut visuals.widgets.active, highlight),
+            (&mut visuals.widgets.open, highlight),
+        ] {
+            widget.bg_fill = fill;
+            widget.weak_bg_fill = fill;
+        }
+        visuals.widgets.inactive.bg_stroke = Stroke::NONE;
+        visuals.widgets.hovered.bg_stroke = Stroke::NONE;
+    })
+}
+
+pub fn combo_box<'a, R>(
+    ui: &mut Ui,
+    t: &ThemeConfig,
+    id: impl egui::AsIdSalt,
+    width: f32,
+    selected: impl egui::IntoAtoms<'a>,
+    options: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<Option<R>> {
+    let style = ui.style().clone();
+    let widgets = &mut ui.visuals_mut().widgets;
+    let surface = t.widget_bg_color.to_opaque();
+    for widget in [
+        &mut widgets.inactive,
+        &mut widgets.hovered,
+        &mut widgets.active,
+        &mut widgets.open,
+    ] {
+        widget.bg_fill = surface;
+        widget.weak_bg_fill = surface;
+        widget.fg_stroke.color = t.text_color;
+    }
+    let response = egui::ComboBox::from_id_salt(id)
+        .width(width)
+        .selected_text(selected)
+        .truncate()
+        .icon(chevron)
+        .popup_style(dropdown_menu_style(t))
+        .show_ui(ui, options);
+    ui.set_style(style);
+    response
+}
+
 pub fn apply_theme(ui: &mut Ui, t: &ThemeConfig) {
     let ctx = ui.ctx().clone();
     let height = field_height(ui, t);
@@ -55,6 +135,8 @@ pub fn apply_theme(ui: &mut Ui, t: &ThemeConfig) {
     };
     visuals.panel_fill = Color32::TRANSPARENT;
     let rounding = egui::CornerRadius::same(t.ui_rounding);
+    let surface = t.title_bg_color.to_opaque();
+    let text = t.text_color.to_opaque();
     for widget in [
         &mut visuals.widgets.noninteractive,
         &mut visuals.widgets.inactive,
@@ -65,6 +147,24 @@ pub fn apply_theme(ui: &mut Ui, t: &ThemeConfig) {
         widget.corner_radius = rounding;
         widget.expansion = 0.;
     }
+    for (widget, fill, stroke) in [
+        (
+            &mut visuals.widgets.hovered,
+            surface.lerp_to_gamma(text, 0.07),
+            field_line(t),
+        ),
+        (
+            &mut visuals.widgets.active,
+            surface.lerp_to_gamma(text, 0.12),
+            Stroke::new(1., t.logo_color.gamma_multiply(0.55)),
+        ),
+        (&mut visuals.widgets.open, t.widget_bg_color, field_line(t)),
+    ] {
+        widget.bg_fill = fill;
+        widget.weak_bg_fill = fill;
+        widget.bg_stroke = stroke;
+        widget.fg_stroke.color = t.text_color;
+    }
     visuals.window_corner_radius = egui::CornerRadius::same(t.panel_radius());
     visuals.menu_corner_radius = rounding;
     visuals.window_fill = t.title_bg_color;
@@ -72,10 +172,13 @@ pub fn apply_theme(ui: &mut Ui, t: &ThemeConfig) {
     visuals.extreme_bg_color = t.widget_bg_color;
     visuals.widgets.inactive.bg_fill = t.widget_bg_color;
     visuals.widgets.inactive.weak_bg_fill = t.widget_bg_color;
-    visuals.widgets.inactive.bg_stroke = line(t);
+    visuals.widgets.inactive.bg_stroke = field_line(t);
     visuals.widgets.noninteractive.bg_stroke = line(t);
-    visuals.selection.bg_fill = t.logo_color;
-    visuals.selection.stroke.color = Color32::WHITE;
+    visuals.selection.bg_fill = t
+        .widget_bg_color
+        .to_opaque()
+        .lerp_to_gamma(t.logo_color.to_opaque(), 0.32);
+    visuals.selection.stroke.color = t.text_color;
     visuals.hyperlink_color = t.logo_color;
     visuals.override_text_color = Some(t.text_color);
     visuals.weak_text_color = Some(muted(t));
@@ -149,24 +252,22 @@ pub fn singleline<'a>(
     hint: Option<&str>,
 ) -> egui::TextEdit<'a> {
     // The default egui theme overrides TextEdit's single-line alignment with top alignment.
-    let font = body_font(t);
     let edit = egui::TextEdit::singleline(text)
         .align(Align2::LEFT_CENTER)
         .text_color(t.text_color)
-        .font(font.clone());
+        .font(body_font(t));
     if let Some(hint) = hint {
-        edit.hint_text(egui::RichText::new(hint).font(font))
+        edit.hint_text(field_label(t, hint))
     } else {
         edit
     }
 }
 
 pub fn multiline<'a>(text: &'a mut String, t: &ThemeConfig, hint: &str) -> egui::TextEdit<'a> {
-    let font = body_font(t);
     egui::TextEdit::multiline(text)
         .text_color(t.text_color)
-        .font(font.clone())
-        .hint_text(RichText::new(hint).font(font))
+        .font(body_font(t))
+        .hint_text(field_label(t, hint))
 }
 
 pub fn field(ui: &mut Ui, t: &ThemeConfig, edit: egui::TextEdit<'_>) -> Response {
@@ -176,7 +277,7 @@ pub fn field(ui: &mut Ui, t: &ThemeConfig, edit: egui::TextEdit<'_>) -> Response
             .frame(
                 egui::Frame::NONE
                     .fill(t.widget_bg_color)
-                    .stroke(line(t))
+                    .stroke(field_line(t))
                     .inner_margin(FIELD_PADDING - egui::Margin::same(1))
                     .corner_radius(t.ui_rounding),
             ),
@@ -324,12 +425,8 @@ fn paint_tool(
 }
 
 pub fn sidebar_add(ui: &mut Ui, t: &ThemeConfig, label: &str, enabled: bool) -> Response {
-    let button = egui::Button::new(
-        egui::RichText::new(format!("＋ {label}"))
-            .strong()
-            .color(t.logo_color),
-    )
-    .fill(t.logo_color.gamma_multiply(0.09));
+    let button = egui::Button::new(RichText::new(format!("＋ {label}")).color(t.logo_color))
+        .fill(t.logo_color.gamma_multiply(0.09));
     ui.add_enabled_ui(enabled, |ui| {
         ui.add_sized([ui.available_width(), 34.], button)
     })
@@ -342,16 +439,18 @@ pub fn paint_centered_text(
     align: Align,
     galley: std::sync::Arc<egui::Galley>,
     color: Color32,
-) {
+) -> f32 {
     let x = align
         .align_size_within_range(galley.size().x, anchor.x..=anchor.x)
         .min;
-    let pos = pos2(x, anchor.y - galley.mesh_bounds.center().y);
-    painter.galley(
-        pos.round_to_pixels(painter.pixels_per_point()),
-        galley,
-        color,
-    );
+    let center_y = if galley.mesh_bounds.is_positive() {
+        galley.mesh_bounds.center().y
+    } else {
+        galley.rect.center().y
+    };
+    let pos = pos2(x, anchor.y - center_y).round_to_pixels(painter.pixels_per_point());
+    painter.galley(pos, galley, color);
+    pos.y + center_y
 }
 
 pub fn centered_label(
@@ -361,9 +460,9 @@ pub fn centered_label(
     label: impl Into<String>,
     font: FontId,
     color: Color32,
-) {
+) -> f32 {
     let galley = painter.layout_no_wrap(label.into(), font, color);
-    paint_centered_text(painter, anchor, align, galley, color);
+    paint_centered_text(painter, anchor, align, galley, color)
 }
 
 pub fn segments(
@@ -376,13 +475,22 @@ pub fn segments(
     let (r, _) = ui.allocate_exact_size(vec2(width, field_height(ui, t)), Sense::hover());
     let radius = t.control_radius(r.size());
     ui.painter().rect_filled(r, radius, t.widget_bg_color);
-    let inset = 2;
-    let item_radius = radius.saturating_sub(inset);
+    let inner_radius = radius.min(4);
     let mut clicked = None;
     for (i, label) in labels.iter().enumerate() {
         let half = width / 2.;
-        let item = Rect::from_min_size(r.min + vec2(half * i as f32, 0.), vec2(half, r.height()))
-            .shrink(f32::from(inset));
+        let item = Rect::from_min_size(r.min + vec2(half * i as f32, 0.), vec2(half, r.height()));
+        let (left, right) = if i == 0 {
+            (radius, inner_radius)
+        } else {
+            (inner_radius, radius)
+        };
+        let item_radius = egui::CornerRadius {
+            nw: left,
+            sw: left,
+            ne: right,
+            se: right,
+        };
         let resp = ui
             .interact(item, ui.scope_id().with(("segment", label)), Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -399,11 +507,9 @@ pub fn segments(
                 StrokeKind::Inside,
             );
         }
-        let pressed = resp.is_pointer_button_down_on();
-        if pressed || (resp.hovered() && !active) {
-            let alpha = if pressed { 0.14 } else { 0.07 };
+        if !active && resp.hovered() {
             ui.painter()
-                .rect_filled(item, item_radius, t.logo_color.gamma_multiply(alpha));
+                .rect_filled(item, item_radius, t.title_bg_color);
         }
         if resp.has_focus() {
             ui.painter().rect_stroke(
@@ -413,8 +519,10 @@ pub fn segments(
                 StrokeKind::Inside,
             );
         }
-        let color = if active || resp.hovered() || resp.has_focus() {
+        let color = if active || resp.has_focus() {
             t.logo_color
+        } else if resp.hovered() {
+            t.text_color
         } else {
             ui.visuals().weak_text_color()
         };
@@ -433,32 +541,91 @@ pub fn segments(
     clicked
 }
 
-pub fn heading(ui: &mut Ui, t: &ThemeConfig, glyph: Icon, label: &str) {
-    let galley = egui::WidgetText::from(title(t, label)).into_galley(
+pub fn heading(ui: &mut Ui, t: &ThemeConfig, glyph: Icon, label: &str) -> Response {
+    icon_label(
         ui,
-        Some(egui::TextWrapMode::Extend),
-        f32::INFINITY,
-        egui::TextStyle::Heading,
+        glyph,
+        19.,
+        t.logo_color,
+        title(t, label),
+        egui::TextWrapMode::Extend,
+    )
+}
+
+pub fn dialog_heading(ui: &mut Ui, t: &ThemeConfig, glyph: Icon, label: &str) {
+    icon_label(
+        ui,
+        glyph,
+        19.,
+        t.logo_color,
+        window_title(t, label),
+        egui::TextWrapMode::Extend,
+    );
+}
+
+pub fn icon_label(
+    ui: &mut Ui,
+    glyph: Icon,
+    icon_size: f32,
+    icon_color: Color32,
+    text: RichText,
+    wrap: egui::TextWrapMode,
+) -> Response {
+    let text_start = icon_size + ui.spacing().item_spacing.x;
+    let galley = egui::WidgetText::from(text).into_galley(
+        ui,
+        Some(wrap),
+        (ui.available_width() - text_start).max(0.),
+        TextStyle::Body,
     );
     let (r, response) = ui.allocate_exact_size(
-        vec2(26. + galley.size().x, galley.size().y.max(20.)),
+        vec2(text_start + galley.size().x, galley.size().y.max(icon_size)),
         Sense::hover(),
     );
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), &galley.job.text)
     });
-    glyph.paint(
+    let response = if galley.elided {
+        response.on_hover_text(&galley.job.text)
+    } else {
+        response
+    };
+    let center_y = paint_centered_text(
         ui.painter(),
-        r.left_center() + vec2(10., 0.),
-        19.,
-        t.logo_color,
-    );
-    paint_centered_text(
-        ui.painter(),
-        r.left_center() + vec2(26., 0.),
+        r.left_center() + vec2(text_start, 0.),
         Align::Min,
         galley,
-        t.text_color,
+        ui.visuals().text_color(),
+    );
+    glyph.paint_for_label(
+        ui.painter(),
+        pos2(r.left() + icon_size * 0.5, center_y),
+        icon_size,
+        icon_color,
+    );
+    response
+}
+
+pub fn validation_hint(ui: &mut Ui, t: &ThemeConfig, rect: Rect, error: &str) {
+    const ICON_SIZE: f32 = 13.;
+    if rect.width() < ICON_SIZE || !rect.is_positive() {
+        return;
+    }
+    let mut hint = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt("validation-hint")
+            .max_rect(rect)
+            .layout(egui::Layout::left_to_right(Align::Center)),
+    );
+    hint.shrink_clip_rect(rect);
+    hint.spacing_mut().item_spacing.x = 5.;
+    icon_label(
+        &mut hint,
+        Icon::Warning,
+        ICON_SIZE,
+        t.btn_close_bg,
+        secondary(t, error).color(t.btn_close_bg),
+        egui::TextWrapMode::Truncate,
     );
 }
 
@@ -495,7 +662,7 @@ pub fn status(
     } else {
         hint.to_owned()
     };
-    let status = egui::WidgetText::from(egui::RichText::new(hint).font(font.clone())).into_galley(
+    let status = egui::WidgetText::from(secondary(t, hint)).into_galley(
         ui,
         Some(egui::TextWrapMode::Truncate),
         (r.width() - 42.).max(0.),
@@ -519,8 +686,8 @@ pub fn status(
         if left < status_right + 12. {
             break;
         }
-        glyph.paint(painter, pos2(left + 9., cy), 16., color);
-        paint_centered_text(painter, pos2(left + 23., cy), Align::Min, text, color);
+        let center_y = paint_centered_text(painter, pos2(left + 23., cy), Align::Min, text, color);
+        glyph.paint_for_label(painter, pos2(left + 9., center_y), 16., color);
         right = left - 18.;
     }
 }
@@ -530,7 +697,7 @@ pub fn switch(ui: &mut Ui, t: &ThemeConfig, width: f32, label: &str, value: &mut
     let galley = egui::WidgetText::from(field_label(t, label)).into_galley(
         ui,
         Some(egui::TextWrapMode::Truncate),
-        (width - 39.).max(0.),
+        (width - SWITCH_WIDTH - 9.).max(0.),
         TextStyle::Body,
     );
     let (r, response) = ui.allocate_exact_size(
@@ -576,8 +743,8 @@ fn switch_response(
         egui::WidgetInfo::selected(egui::Role::Switch, ui.is_enabled(), *value, label)
     });
     let a = ui.ctx().animate_bool_with_time(response.id, *value, 0.14);
-    let center = pos2(r.right() - 15., r.center().y);
-    let track = Rect::from_center_size(center, vec2(30., 18.));
+    let center = pos2(r.right() - SWITCH_WIDTH / 2., r.center().y);
+    let track = Rect::from_center_size(center, vec2(SWITCH_WIDTH, 18.));
     ui.painter()
         .rect_filled(track, 9, t.text_color.gamma_multiply(0.18));
     ui.painter()
@@ -629,12 +796,8 @@ mod tests {
                 .native_pixels_per_point = Some(pixels_per_point);
             let mut output = ctx.run_ui(input, |ui| {
                 apply_theme(ui, &theme);
-                let serial = egui::ComboBox::from_id_salt("serial")
-                    .width(COMPACT_SELECT_WIDTH)
-                    .selected_text("COM7")
-                    .icon(chevron)
-                    .show_ui(ui, |_| ())
-                    .response;
+                let serial =
+                    combo_box(ui, &theme, "serial", COMPACT_SELECT_WIDTH, "COM7", |_| ()).response;
                 let mut baud_rate = "115200".to_owned();
                 let mut name = String::new();
                 let mut interval = 1000;
@@ -651,6 +814,67 @@ mod tests {
             });
             output.textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn dropdown_stays_the_same_on_hover_and_open_and_reuses_its_row_highlight() {
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|style| style.animation_time = 0.);
+        let theme = ThemeConfig::default();
+        let mut popup = None;
+        let mut render = |open, pointer| {
+            let mut trigger = Rect::NOTHING;
+            let mut rows = [Rect::NOTHING; 2];
+            let input = egui::RawInput {
+                events: vec![egui::Event::PointerMoved(pointer)],
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                apply_theme(ui, &theme);
+                if let Some(id) = popup.filter(|_| open) {
+                    egui::Popup::open_id(ui.ctx(), id);
+                }
+                let combo = combo_box(ui, &theme, "data-bits", 120., "8", |ui| {
+                    rows[0] = ui.selectable_label(true, "8").rect;
+                    rows[1] = ui.selectable_label(false, "7").rect;
+                });
+                trigger = combo.response.rect;
+                popup = Some(combo.response.id.with("popup"));
+            });
+            output.textures_delta.clear();
+            (output, trigger, rows)
+        };
+        let fill_at = |output: &egui::FullOutput, pos| {
+            output
+                .shapes
+                .iter()
+                .flat_map(|shape| match &shape.shape {
+                    egui::Shape::Vec(children) => children.as_slice(),
+                    shape => std::slice::from_ref(shape),
+                })
+                .rev()
+                .find_map(|shape| match shape {
+                    egui::Shape::Rect(rect) if rect.rect.contains(pos) && rect.fill.a() == 255 => {
+                        Some(rect.fill)
+                    }
+                    _ => None,
+                })
+                .expect("opaque dropdown background")
+        };
+        let surface = theme.widget_bg_color;
+        let highlight = menu_selection_fill(&theme);
+        let (idle, trigger, _) = render(false, pos2(300., 100.));
+        let cursor = trigger.center();
+        assert_eq!(fill_at(&idle, cursor), surface);
+        let (hover, _, _) = render(false, cursor);
+        assert_eq!(fill_at(&hover, cursor), surface);
+        render(true, cursor);
+        let (opened, _, [selected, other]) = render(true, cursor);
+        assert_eq!(fill_at(&opened, cursor), surface);
+        assert_eq!(fill_at(&opened, selected.center()), highlight);
+        assert_eq!(fill_at(&opened, other.center()), surface);
+        let (hovered, _, _) = render(true, other.center());
+        assert_eq!(fill_at(&hovered, other.center()), highlight);
     }
 
     #[test]

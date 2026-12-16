@@ -15,7 +15,6 @@ pub const RESIZE_CORNER_SIZE: f32 = 14.0;
 
 pub const LOGO_OUTER_RATIO: f32 = 0.25;
 pub const TITLE_SPACING_RATIO: f32 = 0.25;
-pub const TITLE_FONT_RATIO: f32 = 1.42;
 pub const BTN_RADIUS_RATIO: f32 = 0.15;
 pub const BTN_SPACING_RATIO: f32 = 0.38;
 pub const BTN_STROKE_WIDTH: f32 = 0.5;
@@ -153,14 +152,14 @@ impl Default for ThemeConfig {
         Self {
             name: "极简纯白".to_string(),
             is_dark: false,
-            bg_color: egui::Color32::from_rgb(243, 245, 249),
+            bg_color: egui::Color32::from_rgb(245, 246, 247),
             title_bg_color: egui::Color32::from_rgb(255, 255, 255),
             text_color: egui::Color32::from_rgb(29, 35, 47),
             border_color: egui::Color32::from_rgba_premultiplied(0, 0, 0, 25),
             shadow_color: egui::Color32::from_rgba_premultiplied(0, 0, 0, 38),
             scrollbar_color: egui::Color32::from_rgb(170, 179, 194),
             logo_color: egui::Color32::from_rgb(0, 112, 232),
-            widget_bg_color: egui::Color32::from_rgb(241, 244, 249),
+            widget_bg_color: egui::Color32::from_gray(250),
 
             bg_opacity: 1.0,
             corner_proportion: 0.72,
@@ -243,11 +242,8 @@ mod tests {
         let theme = ThemeConfig::default();
         let json_str = serde_json::to_string(&theme).expect("Failed to serialize ThemeConfig");
 
-        // 验证序列化后必定包含我们使用 hex 转换的某些颜色属性
-        assert!(
-            json_str.contains("\"bg_color\":\"#F3F5F9\"")
-                || json_str.contains("\"bg_color\":\"#F3F5F9FF\"")
-        );
+        assert!(json_str.contains("\"bg_color\":\"#F5F6F7FF\""));
+        assert!(json_str.contains("\"widget_bg_color\":\"#FAFAFAFF\""));
         assert!(json_str.contains("\"name\":\"极简纯白\""));
     }
 

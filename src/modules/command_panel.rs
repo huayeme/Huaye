@@ -190,7 +190,6 @@ impl CommandPanel {
             ui.vertical_centered(|ui| {
                 ui.add_space(24.);
                 ui.label(controls::title(t, "暂无常用命令"));
-                ui.label(controls::secondary(t, "保存后可一键填入或发送"));
             });
         }
         let pending = self.pending_send_count();
@@ -305,7 +304,7 @@ impl CommandPanel {
             let size = ctx.content_rect().size();
             ui.set_width((size.x - 64.).clamp(236., 470.));
             ui.horizontal(|ui| {
-                controls::heading(ui, t, Icon::Command, title);
+                controls::dialog_heading(ui, t, Icon::Command, title);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if controls::tool(ui, t, Icon::Close, "关闭", None).clicked() {
                         ui.close();
@@ -331,11 +330,13 @@ impl CommandPanel {
                             });
                             ui.horizontal(|ui| {
                                 ui.label(controls::field_label(t, "格式"));
-                                egui::ComboBox::from_id_salt("command-format")
-                                    .width(controls::COMPACT_SELECT_WIDTH)
-                                    .selected_text(format_label(draft.format))
-                                    .icon(controls::chevron)
-                                    .show_ui(ui, |ui| {
+                                controls::combo_box(
+                                    ui,
+                                    t,
+                                    "command-format",
+                                    controls::COMPACT_SELECT_WIDTH,
+                                    format_label(draft.format),
+                                    |ui| {
                                         ui.selectable_value(
                                             &mut draft.format,
                                             DisplayMode::Ascii,
@@ -346,7 +347,8 @@ impl CommandPanel {
                                             DisplayMode::Hex,
                                             "HEX",
                                         );
-                                    });
+                                    },
+                                );
                             });
                             ui.label(controls::field_label(t, "命令内容"));
                             let hint = if draft.format == DisplayMode::Hex {
