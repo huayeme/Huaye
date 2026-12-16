@@ -168,7 +168,7 @@ impl Pattern {
             self.kind.label(),
             |ui| {
                 for kind in MatchKind::ALL {
-                    ui.selectable_value(&mut self.kind, kind, kind.label());
+                    controls::dropdown_value(ui, &mut self.kind, kind, kind.label());
                 }
             },
         );
@@ -416,8 +416,8 @@ impl TerminalFilters {
                                 controls::COMPACT_SELECT_WIDTH,
                                 if rule.exclude { "排除" } else { "包含" },
                                 |ui| {
-                                    ui.selectable_value(&mut rule.exclude, false, "包含");
-                                    ui.selectable_value(&mut rule.exclude, true, "排除");
+                                    controls::dropdown_value(ui, &mut rule.exclude, false, "包含");
+                                    controls::dropdown_value(ui, &mut rule.exclude, true, "排除");
                                 },
                             );
                             let changed = rule.pattern.kind_menu(ui, t);

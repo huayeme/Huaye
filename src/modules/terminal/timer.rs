@@ -566,8 +566,8 @@ fn edit_fields(
             controls::COMPACT_SELECT_WIDTH,
             format_label(config.format),
             |ui| {
-                ui.selectable_value(&mut config.format, DisplayMode::Ascii, "UTF-8");
-                ui.selectable_value(&mut config.format, DisplayMode::Hex, "HEX");
+                controls::dropdown_value(ui, &mut config.format, DisplayMode::Ascii, "UTF-8");
+                controls::dropdown_value(ui, &mut config.format, DisplayMode::Hex, "HEX");
             },
         );
         ui.checkbox(&mut config.crlf, controls::field_label(t, "追加 CRLF"));

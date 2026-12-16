@@ -159,7 +159,7 @@ impl Default for ThemeConfig {
             shadow_color: egui::Color32::from_rgba_premultiplied(0, 0, 0, 38),
             scrollbar_color: egui::Color32::from_rgb(170, 179, 194),
             logo_color: egui::Color32::from_rgb(0, 112, 232),
-            widget_bg_color: egui::Color32::from_gray(250),
+            widget_bg_color: egui::Color32::from_rgb(232, 233, 234),
 
             bg_opacity: 1.0,
             corner_proportion: 0.72,
@@ -243,7 +243,7 @@ mod tests {
         let json_str = serde_json::to_string(&theme).expect("Failed to serialize ThemeConfig");
 
         assert!(json_str.contains("\"bg_color\":\"#F5F6F7FF\""));
-        assert!(json_str.contains("\"widget_bg_color\":\"#FAFAFAFF\""));
+        assert!(json_str.contains("\"widget_bg_color\":\"#E8E9EAFF\""));
         assert!(json_str.contains("\"name\":\"极简纯白\""));
     }
 

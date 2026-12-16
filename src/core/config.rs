@@ -236,22 +236,29 @@ impl AppConfig {
             new_stock_theme.ui_rounding,
             new_stock_theme.corner_proportion,
         );
+        let palette = (config.theme.bg_color, config.theme.widget_bg_color);
+        let stock_palettes = [
+            (new_stock_theme.bg_color, new_stock_theme.widget_bg_color),
+            (new_stock_theme.bg_color, egui::Color32::from_gray(250)),
+            (
+                egui::Color32::from_rgb(243, 245, 249),
+                egui::Color32::from_rgb(241, 244, 249),
+            ),
+        ];
 
         // 只更新与往版预设完全相同的样式，保留自定义主题和窗口行为。
-        if [current_radii, (12, 0.60), (20, 0.92)].contains(&radii) {
-            let stock_with_saved_radii = ThemeConfig {
-                ui_rounding: radii.0,
-                corner_proportion: radii.1,
-                ..new_stock_theme.clone()
-            };
-            let previous_stock = ThemeConfig {
-                bg_color: egui::Color32::from_rgb(243, 245, 249),
-                widget_bg_color: egui::Color32::from_rgb(241, 244, 249),
-                ..stock_with_saved_radii.clone()
-            };
-            if config.theme == stock_with_saved_radii || config.theme == previous_stock {
-                config.theme = new_stock_theme;
-            }
+        if [current_radii, (12, 0.60), (20, 0.92)].contains(&radii)
+            && stock_palettes.contains(&palette)
+            && config.theme
+                == (ThemeConfig {
+                    ui_rounding: radii.0,
+                    corner_proportion: radii.1,
+                    bg_color: palette.0,
+                    widget_bg_color: palette.1,
+                    ..new_stock_theme.clone()
+                })
+        {
+            config.theme = new_stock_theme;
         }
 
         Ok(config)
@@ -405,15 +412,30 @@ mod tests {
     #[test]
     fn saved_stock_themes_use_current_defaults_without_resetting_window_behavior() {
         let defaults = ThemeConfig::default();
-        for (ui_rounding, corner_proportion) in [
-            (defaults.ui_rounding, defaults.corner_proportion),
-            (12, 0.60),
-            (20, 0.92),
+        for (bg_color, widget_bg_color, ui_rounding, corner_proportion) in [
+            (
+                defaults.bg_color,
+                egui::Color32::from_gray(250),
+                defaults.ui_rounding,
+                defaults.corner_proportion,
+            ),
+            (
+                egui::Color32::from_rgb(243, 245, 249),
+                egui::Color32::from_rgb(241, 244, 249),
+                12,
+                0.60,
+            ),
+            (
+                egui::Color32::from_rgb(243, 245, 249),
+                egui::Color32::from_rgb(241, 244, 249),
+                20,
+                0.92,
+            ),
         ] {
             let old = AppConfig {
                 theme: ThemeConfig {
-                    bg_color: egui::Color32::from_rgb(243, 245, 249),
-                    widget_bg_color: egui::Color32::from_rgb(241, 244, 249),
+                    bg_color,
+                    widget_bg_color,
                     ui_rounding,
                     corner_proportion,
                     ..defaults.clone()

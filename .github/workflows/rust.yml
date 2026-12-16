@@ -71,5 +71,6 @@ jobs:
             target/x86_64-pc-windows-gnu/release/comet.exe
             target/x86_64-pc-windows-gnu/release/MingCute-LICENSE.txt
             LICENSE
+            HarmonyOS-Sans-LICENSE.txt
             THIRD_PARTY_NOTICES.md
           if-no-files-found: error

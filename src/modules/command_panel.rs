@@ -337,12 +337,14 @@ impl CommandPanel {
                                     controls::COMPACT_SELECT_WIDTH,
                                     format_label(draft.format),
                                     |ui| {
-                                        ui.selectable_value(
+                                        controls::dropdown_value(
+                                            ui,
                                             &mut draft.format,
                                             DisplayMode::Ascii,
                                             "UTF-8",
                                         );
-                                        ui.selectable_value(
+                                        controls::dropdown_value(
+                                            ui,
                                             &mut draft.format,
                                             DisplayMode::Hex,
                                             "HEX",

@@ -723,7 +723,7 @@ impl Terminal {
                             selected,
                             |ui| {
                                 for (k, v) in options {
-                                    ui.selectable_value(&mut self.$field, k, v);
+                                    controls::dropdown_value(ui, &mut self.$field, k, v);
                                 }
                             },
                         );
@@ -749,7 +749,12 @@ impl Terminal {
                         ui.label("未检测到串口");
                     }
                     for port in &terminal.available_ports {
-                        ui.selectable_value(&mut terminal.selected_port, port.clone(), port);
+                        controls::dropdown_value(
+                            ui,
+                            &mut terminal.selected_port,
+                            port.clone(),
+                            port,
+                        );
                     }
                 });
                 controls::reveal_on_focus(&menu.response);
@@ -910,10 +915,8 @@ impl Terminal {
                 egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "常用波特率")
             });
             let menu_width = (field.response.rect.width() - 12.).max(88.);
-            let popup = egui::Popup::menu(&button)
+            let popup = controls::dropdown_menu(&button, t)
                 .anchor(field.response.rect)
-                .gap(4.)
-                .style(controls::dropdown_menu_style(t))
                 .width(menu_width);
             let open = popup.is_open();
             controls::chevron(ui, rect, ui.style().interact(&button), open);
@@ -925,7 +928,7 @@ impl Terminal {
                         ui.set_width(ui.available_width());
                         for rate in COMMON_BAUD_RATES {
                             let selected = self.baud_rate_str.trim() == rate;
-                            let item = ui.selectable_label(selected, rate);
+                            let item = controls::dropdown_option(ui, selected, rate);
                             if selected && button.clicked() {
                                 item.scroll_to_me(None);
                             }

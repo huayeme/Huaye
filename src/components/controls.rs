@@ -5,6 +5,7 @@ use egui::{
     pos2, vec2, Align, Align2, Color32, FontId, Painter, Rect, Response, RichText, ScrollArea,
     Sense, Stroke, StrokeKind, TextStyle, Ui,
 };
+use egui::{AtomExt as _, NumExt as _};
 
 pub const SCROLL_INSET: i8 = 8;
 pub const COMPACT_SELECT_WIDTH: f32 = 80.;
@@ -12,6 +13,7 @@ pub const SWITCH_ROW_HEIGHT: f32 = 24.;
 pub const SWITCH_WIDTH: f32 = 30.;
 pub const FORMAT_WIDTH: f32 = 116.;
 const FIELD_PADDING: egui::Margin = egui::Margin::symmetric(9, 6);
+const MENU_GAP: f32 = 5.;
 
 pub fn window_title_family() -> egui::FontFamily {
     egui::FontFamily::Name("window-title".into())
@@ -67,30 +69,43 @@ pub fn field_line(t: &ThemeConfig) -> Stroke {
 }
 
 pub fn menu_selection_fill(t: &ThemeConfig) -> Color32 {
-    t.widget_bg_color
+    t.title_bg_color
         .to_opaque()
-        .lerp_to_gamma(t.text_color.to_opaque(), 0.08)
+        .lerp_to_gamma(t.text_color.to_opaque(), 0.10)
 }
 
-pub fn dropdown_menu_style(t: &ThemeConfig) -> egui::style::StyleModifier {
-    let surface = t.widget_bg_color.to_opaque();
+pub fn dropdown_menu(response: &Response, t: &ThemeConfig) -> egui::Popup<'static> {
+    let surface = t.title_bg_color.to_opaque();
     let highlight = menu_selection_fill(t);
-    egui::style::StyleModifier::new(move |style| {
-        let visuals = &mut style.visuals;
-        visuals.window_fill = surface;
-        visuals.selection.bg_fill = highlight;
-        for (widget, fill) in [
-            (&mut visuals.widgets.inactive, surface),
-            (&mut visuals.widgets.hovered, highlight),
-            (&mut visuals.widgets.active, highlight),
-            (&mut visuals.widgets.open, highlight),
-        ] {
-            widget.bg_fill = fill;
-            widget.weak_bg_fill = fill;
-        }
-        visuals.widgets.inactive.bg_stroke = Stroke::NONE;
-        visuals.widgets.hovered.bg_stroke = Stroke::NONE;
-    })
+    let hover_fill = surface.lerp_to_gamma(t.text_color.to_opaque(), 0.07);
+    let border = Stroke::new(1., t.text_color.gamma_multiply(0.24));
+    let shadow = egui::epaint::Shadow {
+        offset: [0, 3],
+        blur: 10,
+        spread: 0,
+        color: t.shadow_color.gamma_multiply(0.8),
+    };
+    egui::Popup::menu(response)
+        .gap(MENU_GAP)
+        .style(move |style: &mut egui::Style| {
+            let visuals = &mut style.visuals;
+            visuals.window_fill = surface;
+            visuals.window_stroke = border;
+            visuals.popup_shadow = shadow;
+            visuals.selection.bg_fill = highlight;
+            visuals.widgets.inactive.bg_fill = surface;
+            visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+            for widget in [
+                &mut visuals.widgets.hovered,
+                &mut visuals.widgets.active,
+                &mut visuals.widgets.open,
+            ] {
+                widget.bg_fill = hover_fill;
+                widget.weak_bg_fill = hover_fill;
+            }
+            visuals.widgets.inactive.bg_stroke = Stroke::NONE;
+            visuals.widgets.hovered.bg_stroke = Stroke::NONE;
+        })
 }
 
 pub fn combo_box<'a, R>(
@@ -101,27 +116,104 @@ pub fn combo_box<'a, R>(
     selected: impl egui::IntoAtoms<'a>,
     options: impl FnOnce(&mut Ui) -> R,
 ) -> egui::InnerResponse<Option<R>> {
-    let style = ui.style().clone();
-    let widgets = &mut ui.visuals_mut().widgets;
-    let surface = t.widget_bg_color.to_opaque();
-    for widget in [
-        &mut widgets.inactive,
-        &mut widgets.hovered,
-        &mut widgets.active,
-        &mut widgets.open,
-    ] {
-        widget.bg_fill = surface;
-        widget.weak_bg_fill = surface;
-        widget.fg_stroke.color = t.text_color;
+    let trigger_id = ui.make_persistent_id(egui::IdSalt::new(id));
+    let popup_id = trigger_id.with("popup");
+    let open = egui::Popup::is_id_open(ui.ctx(), popup_id);
+    let classes = egui::class::Classes::default();
+    let mut style = ui
+        .widget_style::<egui::widget_style::ButtonStyle>(trigger_id, &classes)
+        .atom_layout;
+    style.frame.fill = t.widget_bg_color.to_opaque();
+    if open {
+        style.frame.stroke = field_line(t);
     }
-    let response = egui::ComboBox::from_id_salt(id)
-        .width(width)
-        .selected_text(selected)
-        .truncate()
-        .icon(chevron)
-        .popup_style(dropdown_menu_style(t))
-        .show_ui(ui, options);
-    ui.set_style(style);
+    let mut visuals = ui.visuals().widgets.inactive;
+    visuals.fg_stroke.color = t.text_color;
+    let arrow = egui::Atom::paint(
+        egui::Vec2::splat(ui.spacing().icon_width),
+        move |ui, args| {
+            chevron(ui, args.rect, &visuals, open);
+        },
+    )
+    .atom_grow(true)
+    .atom_align(Align2::RIGHT_CENTER);
+    let text = selected.into_atoms();
+    let value = text.text().map(String::from).unwrap_or_default();
+    let size = vec2(width, 0.).at_least(style.min_size);
+    let response = style
+        .apply(
+            egui::WidgetAtom::new((text, arrow))
+                .id(trigger_id)
+                .sense(Sense::click())
+                .fallback_font(TextStyle::Button)
+                .wrap_mode(egui::TextWrapMode::Truncate),
+        )
+        .min_size(size)
+        .show(ui)
+        .response;
+    response.widget_info(|| {
+        let mut info = egui::WidgetInfo::new(egui::Role::ComboBox);
+        info.enabled = ui.is_enabled();
+        info.current_text_value = Some(value.clone());
+        info
+    });
+    let inner = dropdown_menu(&response, t)
+        .id(popup_id)
+        .width(response.rect.width())
+        .show(|ui| {
+            ui.set_min_width(ui.available_width());
+            ScrollArea::vertical()
+                .max_height(ui.spacing().combo_height)
+                .show(ui, |ui| {
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                    options(ui)
+                })
+                .inner
+        })
+        .map(|popup| popup.inner);
+    if inner.is_some() {
+        ui.ctx().accesskit_node_builder(popup_id, |node| {
+            node.set_role(egui::accesskit::Role::ListBox)
+        });
+    }
+    egui::InnerResponse::new(inner, response)
+}
+
+pub fn dropdown_option<'a>(
+    ui: &mut Ui,
+    selected: bool,
+    text: impl egui::IntoAtoms<'a>,
+) -> Response {
+    let mark = egui::Atom::paint(egui::Vec2::splat(14.), move |ui, args| {
+        if selected {
+            let center = args.rect.center();
+            let stroke = Stroke::new(1.5, ui.visuals().text_color());
+            ui.painter().add(egui::Shape::line(
+                vec![
+                    center + vec2(-4., 0.),
+                    center + vec2(-1., 3.),
+                    center + vec2(4., -3.),
+                ],
+                stroke,
+            ));
+        }
+    })
+    .atom_grow(true)
+    .atom_align(Align2::RIGHT_CENTER);
+    ui.add(egui::Button::new((text.into_atoms(), mark)).selected(selected))
+}
+
+pub fn dropdown_value<'a, T: PartialEq>(
+    ui: &mut Ui,
+    current: &mut T,
+    value: T,
+    text: impl egui::IntoAtoms<'a>,
+) -> Response {
+    let mut response = dropdown_option(ui, *current == value, text);
+    if response.clicked() && *current != value {
+        *current = value;
+        response.mark_changed();
+    }
     response
 }
 
@@ -817,7 +909,7 @@ mod tests {
     }
 
     #[test]
-    fn dropdown_stays_the_same_on_hover_and_open_and_reuses_its_row_highlight() {
+    fn dropdown_separates_the_menu_background_from_the_trigger_and_selected_row() {
         let ctx = egui::Context::default();
         ctx.global_style_mut(|style| style.animation_time = 0.);
         let theme = ThemeConfig::default();
@@ -835,8 +927,8 @@ mod tests {
                     egui::Popup::open_id(ui.ctx(), id);
                 }
                 let combo = combo_box(ui, &theme, "data-bits", 120., "8", |ui| {
-                    rows[0] = ui.selectable_label(true, "8").rect;
-                    rows[1] = ui.selectable_label(false, "7").rect;
+                    rows[0] = dropdown_option(ui, true, "8").rect;
+                    rows[1] = dropdown_option(ui, false, "7").rect;
                 });
                 trigger = combo.response.rect;
                 popup = Some(combo.response.id.with("popup"));
@@ -861,20 +953,57 @@ mod tests {
                 })
                 .expect("opaque dropdown background")
         };
-        let surface = theme.widget_bg_color;
+        let trigger_fill = theme.widget_bg_color;
+        let menu_fill = theme.title_bg_color;
         let highlight = menu_selection_fill(&theme);
+        assert_ne!(menu_fill, trigger_fill);
+        assert_ne!(menu_fill, highlight);
         let (idle, trigger, _) = render(false, pos2(300., 100.));
         let cursor = trigger.center();
-        assert_eq!(fill_at(&idle, cursor), surface);
+        assert_eq!(fill_at(&idle, cursor), trigger_fill);
         let (hover, _, _) = render(false, cursor);
-        assert_eq!(fill_at(&hover, cursor), surface);
+        assert_eq!(fill_at(&hover, cursor), trigger_fill);
         render(true, cursor);
         let (opened, _, [selected, other]) = render(true, cursor);
-        assert_eq!(fill_at(&opened, cursor), surface);
+        assert_eq!(fill_at(&opened, cursor), trigger_fill);
         assert_eq!(fill_at(&opened, selected.center()), highlight);
-        assert_eq!(fill_at(&opened, other.center()), surface);
+        assert_eq!(fill_at(&opened, other.center()), menu_fill);
+        let menu = opened
+            .shapes
+            .iter()
+            .flat_map(|shape| match &shape.shape {
+                egui::Shape::Vec(children) => children.as_slice(),
+                shape => std::slice::from_ref(shape),
+            })
+            .find_map(|shape| match shape {
+                egui::Shape::Rect(rect)
+                    if rect.fill == menu_fill
+                        && rect.rect.contains_rect(selected)
+                        && rect.rect.contains_rect(other) =>
+                {
+                    Some(rect)
+                }
+                _ => None,
+            })
+            .expect("menu surface");
+        assert!((menu.rect.top() - trigger.bottom() - MENU_GAP).abs() <= 1.);
+        assert_eq!(menu.stroke.width, 1.);
+        assert!(menu.stroke.color.a() > line(&theme).color.a());
         let (hovered, _, _) = render(true, other.center());
-        assert_eq!(fill_at(&hovered, other.center()), highlight);
+        assert_eq!(fill_at(&hovered, selected.center()), highlight);
+        let hovered_fill = fill_at(&hovered, other.center());
+        assert_ne!(hovered_fill, menu_fill);
+        assert_ne!(hovered_fill, highlight);
+        let marks = hovered
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Path(path) if path.points.len() == 3 => Some(&path.points),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(marks.len(), 1);
+        assert!(marks[0].iter().all(|&point| selected.contains(point)));
     }
 
     #[test]

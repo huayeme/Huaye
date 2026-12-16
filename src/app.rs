@@ -1264,7 +1264,7 @@ mod tests {
                     egui::Popup::open_id(ui.ctx(), id.with("popup"));
                 }
                 let combo = controls::combo_box(ui, &theme, "peek-combo", 100., "数据位", |ui| {
-                    let _ = ui.selectable_label(true, "8");
+                    let _ = controls::dropdown_option(ui, true, "8");
                 });
                 combo_id = Some(combo.response.id);
                 controls::modal(egui::Id::unique("peek-dialog"), &theme)
@@ -1306,7 +1306,7 @@ mod tests {
         let hidden = fills(&render(0.));
         for color in [
             theme.widget_bg_color,
-            controls::menu_selection_fill(&theme),
+            theme.title_bg_color,
             dialog_fill,
             tooltip_fill,
         ] {

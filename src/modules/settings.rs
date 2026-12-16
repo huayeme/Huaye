@@ -526,6 +526,10 @@ impl SettingsModule {
                 },
             );
         });
+        ui.label(controls::secondary(
+            theme,
+            "界面使用 HarmonyOS Sans SC 字体。",
+        ));
     }
 }
 
