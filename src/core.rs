@@ -6,6 +6,7 @@ pub mod events;
 pub mod logger;
 pub mod state;
 pub mod theme;
+pub mod update;
 
 use std::fs::{self, OpenOptions, Permissions};
 use std::io::{self, Write};

@@ -2,13 +2,13 @@ use crate::components::{controls, icons::Icon};
 use crate::core::config::{CapturePreferences, DisplayMode, DEFAULT_CAPTURE_DIRECTORY};
 use crate::core::events::AppEvent;
 use crate::core::state::GlobalState;
-use crate::core::theme::ThemeConfig;
+use crate::core::theme::{Appearance, ThemeConfig};
+use crate::core::update::{self, InstallOutcome, Updater};
 use eframe::egui::{self, AtomExt as _};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 mod picker;
-use picker::Picker;
+mod update_page;
 
 const CONTENT_WIDTH: f32 = 560.;
 const SIDEBAR_INSET: f32 = 16.;
@@ -19,16 +19,18 @@ enum Category {
     General,
     Serial,
     Capture,
+    About,
 }
 
 impl Category {
-    const ALL: [Self; 3] = [Self::General, Self::Serial, Self::Capture];
+    const ALL: [Self; 4] = [Self::General, Self::Serial, Self::Capture, Self::About];
 
     fn label(self) -> &'static str {
         match self {
             Self::General => "常规与外观",
             Self::Serial => "收发偏好",
             Self::Capture => "自动保存",
+            Self::About => "关于",
         }
     }
 
@@ -37,18 +39,18 @@ impl Category {
             Self::General => Icon::Settings,
             Self::Serial => Icon::Sliders,
             Self::Capture => Icon::Copy,
+            Self::About => Icon::Info,
         }
     }
 
-    fn matches(self, query: &str, theme_name: &str) -> bool {
+    fn matches(self, query: &str) -> bool {
         let labels: &[&str] = match self {
             Self::General => &[
                 "外观",
                 "主题",
-                "选择主题文件",
-                "载入主题",
-                "JSON",
-                theme_name,
+                "配色模式",
+                "浅色",
+                "深色",
                 "窗口行为",
                 "拖动时全透明",
                 "Alt",
@@ -85,6 +87,17 @@ impl Category {
                 "分钟",
                 DEFAULT_CAPTURE_DIRECTORY,
             ],
+            Self::About => &[
+                "Comet",
+                "作者",
+                "Huaye",
+                "当前版本",
+                "版本更新",
+                "检查更新",
+                "更新版本",
+                "项目主页",
+                "GitHub",
+            ],
         };
         self.label().contains(query)
             || labels
@@ -95,22 +108,15 @@ impl Category {
 
 #[derive(Default)]
 pub struct SettingsModule {
-    pending: Option<PendingSelection>,
+    pending_directory: Option<flume::Receiver<Result<Option<String>, String>>>,
     owner: Option<isize>,
     default_capture_path: Option<PathBuf>,
     category: Category,
     query: String,
     search_open: bool,
-}
-
-enum Selection {
-    Theme(ThemeConfig),
-    Directory(String),
-}
-
-struct PendingSelection {
-    kind: Picker,
-    receiver: flume::Receiver<Result<Option<Selection>, String>>,
+    update_page_open: bool,
+    release_notes: egui_commonmark::CommonMarkCache,
+    pub updater: Updater,
 }
 
 impl SettingsModule {
@@ -123,85 +129,79 @@ impl SettingsModule {
     }
 
     pub fn close(&mut self) {
-        self.pending = None;
+        self.pending_directory = None;
+        self.update_page_open = false;
     }
 
-    fn start_selection(
-        &mut self,
-        ctx: &egui::Context,
-        kind: Picker,
-        task: impl FnOnce() -> Result<Option<Selection>, String> + Send + 'static,
-    ) {
-        if self.pending.is_some() {
+    pub fn show_update_outcome(&mut self, outcome: InstallOutcome) {
+        self.category = Category::About;
+        self.update_page_open = true;
+        self.updater.install_outcome = Some(outcome);
+    }
+
+    fn browse_directory(&mut self, ctx: &egui::Context, folder: Option<PathBuf>) {
+        if self.pending_directory.is_some() {
             return;
         }
         let (tx, rx) = flume::bounded(1);
         let repaint = ctx.clone();
         let result_tx = tx.clone();
+        let owner = self.owner;
         if let Err(error) = std::thread::Builder::new()
             .name("comet-picker".to_owned())
             .spawn(move || {
-                let _ = result_tx.try_send(task());
+                let result = picker::choose_directory(owner, folder.as_deref()).and_then(|path| {
+                    path.map(|path| {
+                        path.into_os_string()
+                            .into_string()
+                            .map_err(|_| "目录名称含有无法保存的字符".to_owned())
+                    })
+                    .transpose()
+                });
+                let _ = result_tx.try_send(result);
                 repaint.request_repaint();
             })
         {
-            let _ = tx.try_send(Err(format!("无法启动文件选择线程：{error}")));
+            let _ = tx.try_send(Err(format!("无法启动目录选择线程：{error}")));
             ctx.request_repaint();
         }
-        self.pending = Some(PendingSelection { kind, receiver: rx });
-    }
-
-    fn browse(&mut self, ctx: &egui::Context, kind: Picker, folder: Option<PathBuf>) {
-        let owner = self.owner;
-        self.start_selection(ctx, kind, move || {
-            picker::choose(kind, owner, folder.as_deref())?
-                .map(|path| match kind {
-                    Picker::Theme => parse_theme_file(&path).map(Selection::Theme),
-                    Picker::Directory => path
-                        .into_os_string()
-                        .into_string()
-                        .map(Selection::Directory)
-                        .map_err(|_| "目录名称含有无法保存的字符".to_owned()),
-                })
-                .transpose()
-        });
+        self.pending_directory = Some(rx);
     }
 
     pub fn poll_selection(&mut self, state: &GlobalState, tx: &flume::Sender<AppEvent>) {
-        let Some(pending) = &self.pending else {
+        let Some(pending) = &self.pending_directory else {
             return;
         };
-        let result = match pending.receiver.try_recv() {
+        let result = match pending.try_recv() {
             Ok(result) => result,
             Err(flume::TryRecvError::Empty) => return,
-            Err(flume::TryRecvError::Disconnected) => Err("文件选择已中断".to_owned()),
+            Err(flume::TryRecvError::Disconnected) => Err("目录选择已中断".to_owned()),
         };
-        self.pending = None;
-        let (text, is_error) = match result {
-            Ok(Some(Selection::Theme(theme))) => {
-                let _ = tx.try_send(AppEvent::UpdateTheme(theme));
-                ("已应用主题".to_owned(), false)
-            }
-            Ok(Some(Selection::Directory(directory))) => {
+        self.pending_directory = None;
+        match result {
+            Ok(Some(directory)) => {
                 let mut preferences = state.capture_preferences.clone();
                 if preferences.directory != directory {
                     preferences.directory = directory;
                     let _ = tx.try_send(AppEvent::UpdateCapturePreferences(preferences));
                 }
-                return;
             }
-            Ok(None) => return,
-            Err(reason) => (reason, true),
-        };
-        let _ = tx.try_send(AppEvent::ToastRequest { text, is_error });
+            Ok(None) => {}
+            Err(text) => {
+                let _ = tx.try_send(AppEvent::ToastRequest {
+                    text,
+                    is_error: true,
+                });
+            }
+        }
     }
 
     fn restore_defaults(tx: &flume::Sender<AppEvent>) {
         tracing::info!(target: "settings", action = "reset_to_defaults");
-        let _ = tx.try_send(AppEvent::UpdateTheme(ThemeConfig::default()));
+        let _ = tx.try_send(AppEvent::UpdateAppearance(Appearance::default()));
         let _ = tx.try_send(AppEvent::UpdateDragTransparent(true));
         let _ = tx.try_send(AppEvent::ToastRequest {
-            text: "已恢复默认主题与窗口设置".to_owned(),
+            text: "已恢复默认外观与窗口设置".to_owned(),
             is_error: false,
         });
     }
@@ -213,19 +213,6 @@ impl SettingsModule {
         tx: &flume::Sender<AppEvent>,
     ) -> bool {
         let theme = &state.theme;
-        if self.pending.is_none() {
-            if let Some(path) = ctx.input(|input| {
-                input
-                    .raw
-                    .dropped_files
-                    .first()
-                    .map(|file| file.path().to_path_buf())
-            }) {
-                self.start_selection(ctx, Picker::Theme, move || {
-                    parse_theme_file(&path).map(|theme| Some(Selection::Theme(theme)))
-                });
-            }
-        }
         let window = ctx.content_rect().size();
         let margin_x = (window.x * 0.045).clamp(25., 38.);
         let margin_y = (window.y * 0.065).clamp(16., 44.);
@@ -272,13 +259,32 @@ impl SettingsModule {
             theme.title_bg_color.to_opaque(),
         );
         self.show_sidebar(ui, theme, sidebar, header_height);
+        if self.update_page_open
+            && (header_button(
+                ui,
+                theme,
+                header.left_center() + egui::vec2(25., 0.),
+                Icon::ChevronLeft,
+                "返回关于",
+                None,
+            ) || (!self.search_open
+                && ui.input_mut(|input| {
+                    input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+                })))
+        {
+            self.update_page_open = false;
+        }
         ui.painter()
             .hline(rect.x_range(), header.bottom(), controls::line(theme));
         header_title(
             ui,
             theme,
             header.shrink2(egui::vec2(40., 0.)),
-            self.category.label(),
+            if self.update_page_open {
+                "版本更新"
+            } else {
+                self.category.label()
+            },
         );
         let close = header_button(
             ui,
@@ -379,7 +385,7 @@ impl SettingsModule {
                 let query = self.query.trim().to_lowercase();
                 let mut categories = Category::ALL
                     .into_iter()
-                    .filter(|category| category.matches(&query, &theme.name))
+                    .filter(|category| category.matches(&query))
                     .peekable();
                 controls::barless_scroll_area(egui::ScrollArea::vertical())
                     .id_salt(("settings-categories", !query.is_empty()))
@@ -394,6 +400,7 @@ impl SettingsModule {
                         for category in categories {
                             if sidebar_item(ui, theme, category, self.category == category) {
                                 self.category = category;
+                                self.update_page_open = false;
                                 self.query.clear();
                                 self.search_open = false;
                             }
@@ -428,7 +435,7 @@ impl SettingsModule {
         tx: &flume::Sender<AppEvent>,
     ) {
         controls::scroll_area(egui::ScrollArea::vertical())
-            .id_salt(("settings-content", self.category))
+            .id_salt(("settings-content", self.category, self.update_page_open))
             .min_scrolled_height(0.)
             .max_height(ui.available_height().max(0.))
             .auto_shrink([false, false])
@@ -442,7 +449,7 @@ impl SettingsModule {
                     },
                 );
                 match self.category {
-                    Category::General => self.general_settings(ui, theme, state, tx),
+                    Category::General => Self::general_settings(ui, theme, state, tx),
                     Category::Serial => serial_settings(ui, theme, state, tx),
                     Category::Capture => {
                         let mut preferences = state.capture_preferences.clone();
@@ -454,7 +461,7 @@ impl SettingsModule {
                             theme,
                             &mut preferences,
                             default_path,
-                            self.pending.is_some(),
+                            self.pending_directory.is_some(),
                         ) {
                             let folder = if preferences.uses_default_directory() {
                                 Some(default_path.clone())
@@ -462,10 +469,23 @@ impl SettingsModule {
                             } else {
                                 crate::core::explicit_path(&preferences.directory).ok()
                             };
-                            self.browse(ui.ctx(), Picker::Directory, folder);
+                            self.browse_directory(ui.ctx(), folder);
                         }
                         if preferences != state.capture_preferences {
                             let _ = tx.try_send(AppEvent::UpdateCapturePreferences(preferences));
+                        }
+                    }
+                    Category::About if self.update_page_open => {
+                        update_page::show(ui, theme, &mut self.updater, &mut self.release_notes);
+                    }
+                    Category::About => {
+                        if about_settings(
+                            ui,
+                            theme,
+                            self.updater.release().map(|release| &release.notes.version),
+                        ) {
+                            self.update_page_open = true;
+                            ui.ctx().request_repaint();
                         }
                     }
                 }
@@ -473,33 +493,33 @@ impl SettingsModule {
     }
 
     fn general_settings(
-        &mut self,
         ui: &mut egui::Ui,
         theme: &ThemeConfig,
         state: &GlobalState,
         tx: &flume::Sender<AppEvent>,
     ) {
-        let waiting = self.pending.is_some();
-        let theme_pending = self
-            .pending
-            .as_ref()
-            .is_some_and(|pending| pending.kind == Picker::Theme);
-        let theme_action = "选择主题文件…";
-        let button_width = action_width(ui, theme, theme_action);
         settings_box(ui, theme, Icon::Edit, "外观", |ui, _| {
-            setting_row(ui, theme, "主题", Some(&theme.name), button_width, |ui| {
-                let label = if theme_pending {
-                    "正在导入…"
-                } else {
-                    theme_action
-                };
-                if action_button(ui, theme, label, waiting)
-                    .on_hover_text("选择 JSON 主题文件，也可以把文件拖入设置窗口")
-                    .clicked()
-                {
-                    self.browse(ui.ctx(), Picker::Theme, None);
-                }
-            });
+            let selected = usize::from(theme.appearance == Appearance::Dark);
+            setting_row(
+                ui,
+                theme,
+                "配色模式",
+                None,
+                controls::FORMAT_WIDTH,
+                |ui| {
+                    let choice = controls::segments(
+                        ui,
+                        theme,
+                        ["浅色", "深色"],
+                        Some(selected),
+                        controls::FORMAT_WIDTH,
+                    );
+                    if let Some(index) = choice.filter(|index| *index != selected) {
+                        let appearance = [Appearance::Light, Appearance::Dark][index];
+                        let _ = tx.try_send(AppEvent::UpdateAppearance(appearance));
+                    }
+                },
+            );
         });
         settings_box(ui, theme, Icon::Sliders, "窗口行为", |ui, _| {
             let mut drag = state.drag_transparent_enabled;
@@ -517,20 +537,65 @@ impl SettingsModule {
                 ui,
                 theme,
                 "恢复默认设置",
-                Some("恢复默认主题与窗口设置。"),
-                button_width,
+                Some("恢复默认外观与窗口设置。"),
+                action_width(ui, theme, "恢复默认"),
                 |ui| {
-                    if action_button(ui, theme, "恢复默认", waiting).clicked() {
+                    if action_button(ui, theme, "恢复默认", false).clicked() {
                         Self::restore_defaults(tx);
                     }
                 },
             );
         });
-        ui.label(controls::secondary(
-            theme,
-            "界面使用 HarmonyOS Sans SC 字体。",
-        ));
     }
+}
+
+fn about_settings(
+    ui: &mut egui::Ui,
+    theme: &ThemeConfig,
+    new_version: Option<&semver::Version>,
+) -> bool {
+    ui.vertical_centered(|ui| {
+        ui.spacing_mut().item_spacing.y = 7.;
+        ui.add_space(3.);
+        let (logo, _) = ui.allocate_exact_size(egui::Vec2::splat(52.), egui::Sense::hover());
+        Icon::Brand.paint(
+            ui.painter(),
+            logo.center(),
+            logo.width(),
+            egui::Color32::WHITE,
+        );
+        let font = controls::window_title_font(theme);
+        ui.label(controls::window_title(theme, "Comet").size((font.size + 5.).max(26.)));
+    });
+    settings_card(ui, theme, |ui| {
+        setting_row(
+            ui,
+            theme,
+            "作者",
+            None,
+            action_width(ui, theme, update::AUTHOR),
+            |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(update::AUTHOR);
+                });
+            },
+        );
+        divider(ui, theme);
+        setting_row(
+            ui,
+            theme,
+            "项目主页",
+            None,
+            action_width(ui, theme, "GitHub"),
+            |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.hyperlink_to("GitHub", update::REPOSITORY);
+                });
+            },
+        );
+        divider(ui, theme);
+        update_page::open_row(ui, theme, new_version)
+    })
 }
 
 fn serial_settings(
@@ -632,7 +697,6 @@ fn settings_box(
     title: &str,
     contents: impl FnOnce(&mut egui::Ui, egui::Id),
 ) {
-    let inset = if ui.available_width() < 260. { 9 } else { 17 };
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 6.;
         let heading = ui.horizontal(|ui| {
@@ -649,17 +713,27 @@ fn settings_box(
                 egui::TextWrapMode::Truncate,
             )
         });
-        egui::Frame::NONE
-            .fill(theme.title_bg_color.to_opaque())
-            .stroke(controls::line(theme))
-            .corner_radius(theme.panel_radius())
-            .inner_margin(egui::Margin::symmetric(inset, 0))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 0.;
-                contents(ui, heading.inner.id);
-            });
+        settings_card(ui, theme, |ui| contents(ui, heading.inner.id));
     });
+}
+
+fn settings_card<T>(
+    ui: &mut egui::Ui,
+    theme: &ThemeConfig,
+    contents: impl FnOnce(&mut egui::Ui) -> T,
+) -> T {
+    let inset = if ui.available_width() < 260. { 9 } else { 17 };
+    egui::Frame::NONE
+        .fill(theme.title_bg_color.to_opaque())
+        .stroke(controls::line(theme))
+        .corner_radius(theme.panel_radius())
+        .inner_margin(egui::Margin::symmetric(inset, 0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 0.;
+            contents(ui)
+        })
+        .inner
 }
 
 fn divider(ui: &mut egui::Ui, theme: &ThemeConfig) {
@@ -952,30 +1026,6 @@ fn switch_row(
     response.changed()
 }
 
-fn read_theme_file(path: &Path) -> Result<String, String> {
-    const MAX_BYTES: u64 = 1024 * 1024;
-    let mut bytes = Vec::new();
-    std::fs::File::open(path)
-        .and_then(|file| file.take(MAX_BYTES + 1).read_to_end(&mut bytes))
-        .map_err(|err| err.to_string())?;
-    if bytes.len() as u64 > MAX_BYTES {
-        return Err("主题文件不应超过 1 MB".to_owned());
-    }
-    String::from_utf8(bytes).map_err(|err| err.to_string())
-}
-
-fn parse_theme_file(path: &Path) -> Result<ThemeConfig, String> {
-    let json = read_theme_file(path).map_err(|error| format!("读取主题失败：{error}"))?;
-    parse_theme(&json)
-}
-
-fn parse_theme(json: &str) -> Result<ThemeConfig, String> {
-    let theme: ThemeConfig =
-        serde_json::from_str(json).map_err(|error| format!("主题格式无效：{error}"))?;
-    theme.validate().map_err(str::to_owned)?;
-    Ok(theme)
-}
-
 fn sidebar_item(
     ui: &mut egui::Ui,
     theme: &ThemeConfig,
@@ -1121,11 +1171,8 @@ mod tests {
             assert_eq!(color(heading), state.theme.text_color);
             assert_eq!(color(label), state.theme.text_color);
             if category == Category::General {
-                for detail in [
-                    "极简纯白",
-                    "按住 Alt 暂时隐藏内容。",
-                    "恢复默认主题与窗口设置。",
-                ] {
+                for detail in ["按住 Alt 暂时隐藏内容。", "恢复默认外观与窗口设置。"]
+                {
                     assert!(size(detail) < size(label));
                     assert_eq!(color(detail), controls::muted(&state.theme));
                 }
@@ -1416,9 +1463,10 @@ mod tests {
                 render(&ctx, &mut settings, &state, &tx, window, Vec::new());
                 let output = render(&ctx, &mut settings, &state, &tx, window, Vec::new());
                 let body_label = match category {
-                    Category::General => "主题",
+                    Category::General => "配色模式",
                     Category::Serial => "接收格式",
                     Category::Capture => "原始数据（BIN）",
+                    Category::About => "作者",
                 };
                 let control = text_positions(&output, body_label)[0];
                 assert!(window.contains(control));
@@ -1429,6 +1477,193 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn about_opens_release_notes_and_keeps_update_actions_on_the_detail_page() {
+        let ctx = egui::Context::default();
+        crate::setup_custom_fonts(&ctx);
+        let state = GlobalState::default();
+        let (tx, _rx) = flume::unbounded();
+        let mut settings = SettingsModule {
+            category: Category::About,
+            updater: update::tests::updater_with_current_notes(),
+            ..Default::default()
+        };
+        let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024., 650.));
+        render(&ctx, &mut settings, &state, &tx, window, Vec::new());
+        let output = render(&ctx, &mut settings, &state, &tx, window, Vec::new());
+        let bounds = |text: &str| painted_text(&output, text).visual_bounding_rect();
+        let logo = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Mesh(mesh) => {
+                    let rect = mesh.calc_bounds();
+                    ((rect.width() - 52.).abs() < 1. && (rect.height() - 52.).abs() < 1.)
+                        .then_some(rect)
+                }
+                _ => None,
+            })
+            .expect("large logo");
+        let name = bounds("Comet");
+        assert!((logo.center().x - name.center().x).abs() < 2.);
+        assert!(logo.bottom() < name.top());
+        let author = bounds("作者");
+        let homepage = bounds("项目主页");
+        let version_label = bounds("当前版本");
+        let version = bounds(&format!("V{}", update::VERSION));
+        assert!(author.bottom() < homepage.top());
+        assert!(homepage.bottom() < version_label.top());
+        assert!(version_label.right() < version.left());
+        assert!((version_label.center().y - version.center().y).abs() < 2.);
+        assert!(text_positions(&output, "更新版本").is_empty());
+        assert!(text_positions(&output, "检查更新").is_empty());
+        let update_dot = |output: &egui::FullOutput| {
+            output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Circle(circle) if circle.fill == update_page::UPDATE_DOT => {
+                    Some(circle.center)
+                }
+                _ => None,
+            })
+        };
+        assert!(update_dot(&output).is_none());
+        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Rect(rect) if rect.fill == state.theme.title_bg_color.to_opaque()
+                && [author, homepage, version_label, version].iter().all(|row| rect.rect.contains_rect(*row))
+        )));
+
+        let click = |pointer, pressed| {
+            vec![
+                egui::Event::PointerMoved(pointer),
+                egui::Event::PointerButton {
+                    pos: pointer,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        let github = bounds("GitHub").center();
+        render(
+            &ctx,
+            &mut settings,
+            &state,
+            &tx,
+            window,
+            click(github, true),
+        );
+        let output = render(
+            &ctx,
+            &mut settings,
+            &state,
+            &tx,
+            window,
+            click(github, false),
+        );
+        assert!(output.platform_output.commands.iter().any(|command| {
+            matches!(command, egui::OutputCommand::OpenUrl(link) if link.url == update::REPOSITORY)
+        }));
+
+        let pointer = version_label.center();
+        let hovered = render(
+            &ctx,
+            &mut settings,
+            &state,
+            &tx,
+            window,
+            vec![egui::Event::PointerMoved(pointer)],
+        );
+        assert!(!hovered.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Rect(rect) if rect.fill == state.theme.widget_bg_color && rect.rect.contains(pointer)
+        )));
+        let arrow_color = |output: &egui::FullOutput| {
+            output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Mesh(mesh)
+                    if mesh.calc_bounds().left() > version.right()
+                        && (mesh.calc_bounds().center().y - version.center().y).abs() < 2. =>
+                {
+                    mesh.vertices.first().map(|vertex| vertex.color)
+                }
+                _ => None,
+            })
+        };
+        assert_eq!(arrow_color(&hovered), Some(controls::muted(&state.theme)));
+        render(
+            &ctx,
+            &mut settings,
+            &state,
+            &tx,
+            window,
+            click(pointer, true),
+        );
+        render(
+            &ctx,
+            &mut settings,
+            &state,
+            &tx,
+            window,
+            click(pointer, false),
+        );
+        let details = render(&ctx, &mut settings, &state, &tx, window, Vec::new());
+        assert!(settings.update_page_open);
+        let current_notes = text_positions(&details, "当前版本的发布说明。")[0];
+        assert!(text_positions(&details, "检查更新")
+            .iter()
+            .all(|point| point.y > current_notes.y));
+        assert!(!text_positions(&details, "检查更新").is_empty());
+        assert!(text_positions(&details, "更新版本").is_empty());
+        let escape = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        render(&ctx, &mut settings, &state, &tx, window, vec![escape]);
+        assert!(!settings.update_page_open);
+
+        settings.updater = update::tests::updater_with_release();
+        let output = render(&ctx, &mut settings, &state, &tx, window, Vec::new());
+        let dot = update_dot(&output).expect("notification dot");
+        let new_version = painted_text(&output, "V9.0.0").visual_bounding_rect();
+        assert!(dot.x < new_version.left());
+        assert!(text_positions(&output, &format!("V{}", update::VERSION)).is_empty());
+        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Mesh(mesh) if mesh.calc_bounds().left() > new_version.right()
+                && (mesh.calc_bounds().center().y - dot.y).abs() < 2.
+        )));
+        render(
+            &ctx,
+            &mut settings,
+            &state,
+            &tx,
+            window,
+            click(pointer, true),
+        );
+        render(
+            &ctx,
+            &mut settings,
+            &state,
+            &tx,
+            window,
+            click(pointer, false),
+        );
+        let details = render(&ctx, &mut settings, &state, &tx, window, Vec::new());
+        let release_notes = text_positions(&details, "已改进串口收发。")[0];
+        assert!(text_positions(&details, "检查更新").is_empty());
+        assert!(text_positions(&details, "更新版本")[0].y > release_notes.y);
+        if update::SUPPORTED {
+            assert!(!text_positions(&details, "更新版本").is_empty());
+            assert!(settings.updater.can_update());
+        }
+
+        settings.updater = update::tests::updater_with_current_notes();
+        settings.show_update_outcome(InstallOutcome::Installed);
+        let installed = render(&ctx, &mut settings, &state, &tx, window, Vec::new());
+        assert!(
+            !text_positions(&installed, &format!("已更新到 v{}。", update::VERSION)).is_empty()
+        );
     }
 
     #[test]
@@ -1447,7 +1682,7 @@ mod tests {
         let output = render(&ctx, &mut settings, &state, &tx, window, Vec::new());
         assert!(text_positions(&output, "原始数据（BIN）").is_empty());
         assert!(text_positions(&output, Category::Serial.label()).is_empty());
-        assert!(!text_positions(&output, "主题").is_empty());
+        assert!(!text_positions(&output, "配色模式").is_empty());
         let click = |settings: &mut SettingsModule, position| {
             let events = |pressed| {
                 vec![
@@ -1613,36 +1848,41 @@ mod tests {
     }
 
     #[test]
-    fn importing_an_existing_theme_still_applies_its_settings() {
+    fn appearance_choices_can_switch_in_both_directions() {
+        let ctx = egui::Context::default();
+        crate::setup_custom_fonts(&ctx);
         let mut settings = SettingsModule::new();
-        let (app_tx, app_rx) = flume::unbounded();
-        let (file_tx, file_rx) = flume::bounded(1);
-        settings.pending = Some(PendingSelection {
-            kind: Picker::Theme,
-            receiver: file_rx,
-        });
-        file_tx
-            .send(
-                parse_theme(include_str!("../../strawberry_theme.json"))
-                    .map(|theme| Some(Selection::Theme(theme))),
-            )
-            .unwrap();
-
-        settings.poll_selection(&GlobalState::default(), &app_tx);
-
-        let AppEvent::UpdateTheme(theme) = app_rx.try_recv().unwrap() else {
-            panic!("导入主题后未更新主题");
-        };
-        assert_eq!(theme.name, "草莓奶白");
-        assert_eq!(theme.ui_rounding, 8);
-        assert!(matches!(
-            app_rx.try_recv().unwrap(),
-            AppEvent::ToastRequest {
-                is_error: false,
-                ..
+        let (tx, rx) = flume::unbounded();
+        let mut state = GlobalState::default();
+        let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1024., 650.));
+        for (label, expected) in [("深色", Appearance::Dark), ("浅色", Appearance::Light)] {
+            render(&ctx, &mut settings, &state, &tx, window, Vec::new());
+            let output = render(&ctx, &mut settings, &state, &tx, window, Vec::new());
+            let pos = text_positions(&output, label)[0];
+            for pressed in [true, false] {
+                render(
+                    &ctx,
+                    &mut settings,
+                    &state,
+                    &tx,
+                    window,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
             }
-        ));
-        assert!(settings.pending.is_none());
+            assert!(
+                matches!(rx.try_recv(), Ok(AppEvent::UpdateAppearance(appearance)) if appearance == expected)
+            );
+            assert!(rx.is_empty());
+            state.theme = ThemeConfig::for_appearance(expected);
+        }
     }
 
     #[test]
@@ -1650,21 +1890,16 @@ mod tests {
         let (app_tx, app_rx) = flume::unbounded();
         let mut settings = SettingsModule::new();
         let mut state = GlobalState::default();
-        for kind in [Picker::Theme, Picker::Directory] {
-            let (tx, receiver) = flume::bounded(1);
-            settings.pending = Some(PendingSelection { kind, receiver });
-            tx.send(Ok(None)).unwrap();
-            settings.poll_selection(&state, &app_tx);
-            assert!(settings.pending.is_none());
-            assert!(app_rx.is_empty());
-        }
         let (tx, receiver) = flume::bounded(1);
-        settings.pending = Some(PendingSelection {
-            kind: Picker::Theme,
-            receiver,
-        });
-        tx.send(parse_theme("{").map(|theme| Some(Selection::Theme(theme))))
-            .unwrap();
+        settings.pending_directory = Some(receiver);
+        tx.send(Ok(None)).unwrap();
+        settings.poll_selection(&state, &app_tx);
+        assert!(settings.pending_directory.is_none());
+        assert!(app_rx.is_empty());
+
+        let (tx, receiver) = flume::bounded(1);
+        settings.pending_directory = Some(receiver);
+        tx.send(Err("目录名称含有无法保存的字符".into())).unwrap();
         settings.poll_selection(&state, &app_tx);
         assert!(matches!(
             app_rx.try_recv(),
@@ -1673,25 +1908,16 @@ mod tests {
         assert!(app_rx.is_empty());
 
         let (tx, receiver) = flume::bounded(1);
-        settings.pending = Some(PendingSelection {
-            kind: Picker::Directory,
-            receiver,
-        });
+        settings.pending_directory = Some(receiver);
         settings.close();
-        assert!(tx
-            .send(Ok(Some(Selection::Directory("late".into()))))
-            .is_err());
+        assert!(tx.send(Ok(Some("late".into()))).is_err());
         settings.poll_selection(&state, &app_tx);
         assert!(app_rx.is_empty());
 
         let (tx, receiver) = flume::bounded(1);
-        settings.pending = Some(PendingSelection {
-            kind: Picker::Directory,
-            receiver,
-        });
+        settings.pending_directory = Some(receiver);
         state.capture_preferences.readable = true;
-        tx.send(Ok(Some(Selection::Directory("chosen folder".into()))))
-            .unwrap();
+        tx.send(Ok(Some("chosen folder".into()))).unwrap();
         settings.poll_selection(&state, &app_tx);
         assert!(
             matches!(app_rx.try_recv(), Ok(AppEvent::UpdateCapturePreferences(prefs))
@@ -1720,14 +1946,14 @@ mod tests {
     }
 
     #[test]
-    fn restoring_defaults_applies_theme_and_behavior() {
+    fn restoring_defaults_applies_appearance_and_behavior() {
         let (app_tx, app_rx) = flume::unbounded();
         SettingsModule::restore_defaults(&app_tx);
 
-        let AppEvent::UpdateTheme(theme) = app_rx.try_recv().unwrap() else {
-            panic!("恢复默认设置后未更新主题");
-        };
-        assert!(theme == ThemeConfig::default());
+        assert!(matches!(
+            app_rx.try_recv().unwrap(),
+            AppEvent::UpdateAppearance(Appearance::Light)
+        ));
         assert!(matches!(
             app_rx.try_recv().unwrap(),
             AppEvent::UpdateDragTransparent(true)
@@ -1736,11 +1962,14 @@ mod tests {
 
     #[test]
     fn search_finds_preferences_across_categories() {
-        assert!(Category::Serial.matches("滚动", ""));
-        assert!(Category::General.matches("alt", ""));
-        assert!(Category::General.matches("草莓", "草莓奶白"));
-        assert!(!Category::General.matches("串口", ""));
-        assert!(Category::Capture.matches("保存目录", ""));
-        assert!(Category::Capture.matches("data", ""));
+        assert!(Category::Serial.matches("滚动"));
+        assert!(Category::General.matches("alt"));
+        assert!(Category::General.matches("浅色"));
+        assert!(Category::General.matches("深色"));
+        assert!(!Category::General.matches("串口"));
+        assert!(Category::Capture.matches("保存目录"));
+        assert!(Category::Capture.matches("data"));
+        assert!(Category::About.matches("版本更新"));
+        assert!(Category::About.matches("github"));
     }
 }

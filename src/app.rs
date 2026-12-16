@@ -8,6 +8,7 @@ use crate::core::config::{AppConfig, ConfigFile};
 use crate::core::events::AppEvent;
 use crate::core::state::GlobalState;
 use crate::core::theme::*;
+use crate::core::update::{InstallOutcome, UpdateNotice};
 use crate::modules::{
     settings::SettingsModule,
     terminal::{Terminal, TITLE_COMPACT_WIDTH},
@@ -42,7 +43,7 @@ pub struct MyApp {
 
     init_frames: u8,
     startup_frame_count: u8,
-    last_theme: ThemeConfig,
+    last_appearance: Option<Appearance>,
     is_dragging_window: bool,
     config_saver: ConfigSaver,
     config_file: Option<Arc<ConfigFile>>,
@@ -58,14 +59,17 @@ pub struct MyApp {
 }
 
 impl MyApp {
-    pub fn new(event_rx: flume::Receiver<AppEvent>) -> Self {
+    pub fn new(
+        event_rx: flume::Receiver<AppEvent>,
+        update_outcome: Option<InstallOutcome>,
+    ) -> Self {
         let (config, config_file, config_error) = match ConfigFile::open() {
             Ok((config, file)) => (config, Some(Arc::new(file)), None),
             Err(error) => (AppConfig::default(), None, Some(error)),
         };
 
         let state = GlobalState {
-            theme: config.theme.clone(),
+            theme: ThemeConfig::for_appearance(config.appearance),
             drag_transparent_enabled: config.drag_transparent_enabled,
             serial_preferences: config.serial_preferences,
             capture_preferences: config.capture_preferences,
@@ -89,19 +93,21 @@ impl MyApp {
         let mut terminal = Terminal::new(state.serial_preferences);
         terminal.set_capture_preferences(state.capture_preferences.clone());
 
+        let settings_open = update_outcome.is_some();
+        let mut settings = SettingsModule::new();
+        if let Some(outcome) = update_outcome {
+            settings.show_update_outcome(outcome);
+        }
         Self {
             terminal,
             terminal_layout: ThreePanelLayout::default(),
-            settings: SettingsModule::new(),
-            settings_open: false,
+            settings,
+            settings_open,
 
             event_tx,
             event_rx,
 
-            last_theme: ThemeConfig {
-                name: String::new(),
-                ..ThemeConfig::default()
-            },
+            last_appearance: None,
             state,
 
             cpu_usage: 0.0,
@@ -155,18 +161,12 @@ impl MyApp {
             AppEvent::LogMessage(msg) => {
                 tracing::debug!("收到异步消息: {}", msg);
             }
-            AppEvent::UpdateTheme(new_theme) => {
-                let old_name = self.state.theme.name.clone();
-                self.state.theme = new_theme;
-                self.mark_config_dirty();
-                tracing::info!(
-                    target: "config",
-                    action = "theme_changed",
-                    old_theme = %old_name,
-                    new_theme = %self.state.theme.name,
-                    bg_opacity = self.state.theme.bg_opacity,
-                    corner_radius = self.state.theme.ui_rounding,
-                );
+            AppEvent::UpdateAppearance(appearance) => {
+                if self.state.theme.appearance != appearance {
+                    self.state.theme = ThemeConfig::for_appearance(appearance);
+                    self.mark_config_dirty();
+                    tracing::info!(target: "config", action = "appearance_changed", ?appearance);
+                }
             }
             AppEvent::UpdateDragTransparent(enabled) => {
                 self.state.drag_transparent_enabled = enabled;
@@ -217,7 +217,7 @@ impl MyApp {
 
 fn config_snapshot(state: &GlobalState) -> AppConfig {
     AppConfig {
-        theme: state.theme.clone(),
+        appearance: state.theme.appearance,
         drag_transparent_enabled: state.drag_transparent_enabled,
         serial_preferences: state.serial_preferences,
         capture_preferences: state.capture_preferences.clone(),
@@ -372,6 +372,15 @@ impl eframe::App for MyApp {
 
         let current_time = ctx.input(|i| i.time);
 
+        if self.init_frames == 2 {
+            self.settings.updater.check_at_startup(ctx);
+        }
+        match self.settings.updater.poll(ctx) {
+            Some(UpdateNotice::Available(message)) => self.show_toast(message, false, current_time),
+            Some(UpdateNotice::Ready) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            None => {}
+        }
+
         self.terminal.poll_ports(ctx, &self.event_tx);
         self.terminal.handle_background_events(&self.event_tx);
         if self.settings_open {
@@ -465,75 +474,35 @@ impl eframe::App for MyApp {
         let peek_factor =
             ctx.animate_bool_with_time(egui::Id::unique("peek_anim"), is_peeking, ANIM_DURATION);
 
-        let current_render_opacity = lerp(theme.bg_opacity, 0.0, peek_factor);
         let ui_alpha_factor = 1.0 - peek_factor;
 
-        if &self.last_theme != theme
+        if self.last_appearance != Some(theme.appearance)
             || root.spacing().interact_size.y != controls::field_height(root, theme)
         {
             controls::apply_theme(root, theme);
-            self.last_theme = theme.clone();
+            self.last_appearance = Some(theme.appearance);
         }
 
-        let bg_c = theme.bg_color;
-        let bg_color = egui::Color32::from_rgba_unmultiplied(
-            bg_c.r(),
-            bg_c.g(),
-            bg_c.b(),
-            (current_render_opacity * 255.0) as u8,
-        );
-
-        let title_bg_c = theme.title_bg_color;
-        let title_bg_color = egui::Color32::from_rgba_unmultiplied(
-            title_bg_c.r(),
-            title_bg_c.g(),
-            title_bg_c.b(),
-            (current_render_opacity * 255.0) as u8,
-        );
-
-        let fade_color = |c: egui::Color32| -> egui::Color32 {
-            egui::Color32::from_rgba_unmultiplied(
-                c.r(),
-                c.g(),
-                c.b(),
-                (c.a() as f32 * ui_alpha_factor) as u8,
-            )
-        };
+        let fade_color = |color: egui::Color32| color.gamma_multiply(ui_alpha_factor);
+        let bg_color = fade_color(theme.bg_color);
+        let title_bg_color = fade_color(theme.title_bg_color);
         let text_color = fade_color(theme.text_color);
 
-        let current_shadow_color = theme.shadow_color;
-        let base_shadow_a = current_shadow_color.a() as f32;
-        let normal_shadow_alpha = base_shadow_a * theme.shadow_intensity * theme.bg_opacity;
-        let target_peek_shadow_alpha = if theme.shadow_intensity > 0.0 {
-            (base_shadow_a * theme.shadow_intensity * PEEK_SHADOW_MULTIPLIER)
-                .max(PEEK_SHADOW_MIN_ALPHA)
-        } else {
-            0.0
-        };
+        let normal_shadow_alpha = theme.shadow_color.a() as f32;
+        let target_peek_shadow_alpha =
+            (normal_shadow_alpha * PEEK_SHADOW_MULTIPLIER).max(PEEK_SHADOW_MIN_ALPHA);
         let final_shadow_alpha = lerp(normal_shadow_alpha, target_peek_shadow_alpha, peek_factor)
             .clamp(0.0, 255.0) as u8;
 
-        let final_shadow_color = egui::Color32::from_rgba_unmultiplied(
-            current_shadow_color.r(),
-            current_shadow_color.g(),
-            current_shadow_color.b(),
-            final_shadow_alpha,
-        );
+        let final_shadow_color = egui::Color32::from_black_alpha(final_shadow_alpha);
 
-        let current_border_color = theme.border_color;
-        let base_border_a = current_border_color.a() as f32;
-        let normal_border_alpha =
-            base_border_a + (255.0 - base_border_a) * (1.0 - theme.bg_opacity);
-        let target_peek_border_alpha = 255.0;
-        let current_border_alpha = lerp(normal_border_alpha, target_peek_border_alpha, peek_factor)
-            .clamp(0.0, 255.0) as u8;
-
-        let final_border_color = egui::Color32::from_rgba_unmultiplied(
-            current_border_color.r(),
-            current_border_color.g(),
-            current_border_color.b(),
-            current_border_alpha,
-        );
+        let final_border_color = if peek_factor == 0.0 {
+            theme.border_color
+        } else {
+            let [red, green, blue, alpha] = theme.border_color.to_srgba_unmultiplied();
+            let alpha = lerp(f32::from(alpha), 255.0, peek_factor) as u8;
+            egui::Color32::from_rgba_unmultiplied(red, green, blue, alpha)
+        };
 
         let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         // 我们完全摒弃了原生窗口配置，所有的渲染都在自定义无边框模式下进行
@@ -619,7 +588,7 @@ impl eframe::App for MyApp {
 
                 if !is_fullscreen_mode
                     && (safe_blur > 0 || safe_spread > 0)
-                    && theme.shadow_intensity > 0.0
+                    && theme.shadow_color.a() > 0
                 {
                     let shadow = eframe::epaint::Shadow {
                         offset: [0, 0],
@@ -1115,15 +1084,9 @@ impl eframe::App for MyApp {
                         theme.title_bg_color.b(),
                         base_alpha,
                     );
-                    let stroke_alpha = (theme.border_color.a() as f32 * container_alpha) as u8;
                     let toast_stroke = egui::Stroke::new(
                         theme.border_thickness as f32,
-                        egui::Color32::from_rgba_unmultiplied(
-                            theme.border_color.r(),
-                            theme.border_color.g(),
-                            theme.border_color.b(),
-                            stroke_alpha,
-                        ),
+                        theme.border_color.gamma_multiply(container_alpha),
                     );
 
                     let toast_max_width = screen_rect.width() * 0.8;
@@ -1236,6 +1199,7 @@ impl eframe::App for MyApp {
         if let Some(handle) = self.sysinfo_handle.take() {
             let _ = handle.join();
         }
+        self.settings.updater.install_on_exit();
     }
 }
 
@@ -1245,9 +1209,15 @@ mod tests {
 
     #[test]
     fn peek_fades_combo_menus_dialogs_and_tooltips_with_the_main_content() {
+        for appearance in [Appearance::Light, Appearance::Dark] {
+            check_peek_fades_floating_layers(appearance);
+        }
+    }
+
+    fn check_peek_fades_floating_layers(appearance: Appearance) {
         let ctx = egui::Context::default();
-        ctx.global_style_mut(|style| style.animation_time = 0.);
-        let theme = ThemeConfig::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.);
+        let theme = ThemeConfig::for_appearance(appearance);
         let outline = egui::Color32::from_gray(103);
         let dialog_fill = egui::Color32::from_gray(173);
         let tooltip_fill = egui::Color32::from_gray(183);
@@ -1258,7 +1228,7 @@ mod tests {
                 ui.painter().rect_filled(ui.max_rect(), 0., outline);
                 ui.set_opacity(opacity);
                 let selection_fill = ui.visuals().selection.bg_fill;
-                assert_ne!(selection_fill, controls::menu_selection_fill(&theme));
+                assert_ne!(selection_fill, theme.widget_bg_color);
                 assert_eq!(ui.visuals().selection.stroke.color, theme.text_color);
                 if let Some(id) = combo_id {
                     egui::Popup::open_id(ui.ctx(), id.with("popup"));

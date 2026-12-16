@@ -823,12 +823,12 @@ impl Terminal {
         } else {
             "打开串口"
         };
-        let connect = egui::Button::new(egui::RichText::new(btn).color(egui::Color32::WHITE))
-            .fill(if self.is_open() || self.is_closing() {
-                t.btn_close_bg
-            } else {
-                t.logo_color
-            })
+        let connect_fill = if self.is_open() || self.is_closing() {
+            t.btn_close_bg
+        } else {
+            t.logo_color
+        };
+        let connect = controls::filled_button(btn, connect_fill)
             .corner_radius(t.control_radius(egui::vec2(width, 36.)));
         let response = ui
             .add_enabled_ui(!self.is_connecting() && !self.is_closing(), |ui| {
@@ -866,12 +866,7 @@ impl Terminal {
         ui.horizontal(|ui| controls::heading(ui, t, Icon::Chart, "传输统计"));
         for (kind, color, key, bytes) in [
             (Icon::Down, t.logo_color, "接收", self.rx_bytes),
-            (
-                Icon::Up,
-                egui::Color32::from_rgb(31, 168, 112),
-                "发送",
-                self.tx_bytes,
-            ),
+            (Icon::Up, t.tx_icon_color, "发送", self.tx_bytes),
         ] {
             ui.horizontal_wrapped(|ui| {
                 controls::icon_label(
@@ -1474,15 +1469,14 @@ impl Terminal {
         };
         let can_send = disabled_reason.is_none();
         let button_text = if pending { "发送中…" } else { "发送" };
-        let (foreground, background) = if can_send {
-            (egui::Color32::WHITE, t.logo_color)
+        let button = if can_send {
+            controls::filled_button(button_text, t.logo_color)
         } else {
-            (controls::muted(t), t.widget_bg_color)
-        };
-        let button = egui::Button::new(egui::RichText::new(button_text).color(foreground))
-            .fill(background)
-            .wrap_mode(egui::TextWrapMode::Extend)
-            .corner_radius(t.control_radius(send_rect.size()));
+            egui::Button::new(egui::RichText::new(button_text).color(controls::muted(t)))
+                .fill(t.widget_bg_color)
+        }
+        .wrap_mode(egui::TextWrapMode::Extend)
+        .corner_radius(t.control_radius(send_rect.size()));
         let response = ui
             .scope_builder(egui::UiBuilder::new().max_rect(send_rect), |ui| {
                 if !can_send {
@@ -2670,7 +2664,7 @@ mod tests {
             modifiers: egui::Modifiers::COMMAND,
         }]);
         let fill = ctx.global_style().visuals.selection.bg_fill;
-        assert_ne!(fill, controls::menu_selection_fill(&theme));
+        assert_ne!(fill, theme.widget_bg_color);
         assert!(selected.shapes.iter().any(|shape| matches!(
             &shape.shape,
             egui::Shape::Text(label) if label.galley.job.text == text

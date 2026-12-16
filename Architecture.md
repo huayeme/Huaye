@@ -15,7 +15,7 @@ Comet 使用 Rust、eframe/egui 和 OpenGL，在 Windows 上启动为桌面串�
 | [`src/modules/terminal_log.rs`](src/modules/terminal_log.rs) | 把原始字节组织成记录和可见行，在 UTF-8、HEX 和原始字节位置之间映射。 |
 | [`src/modules/terminal_filter.rs`](src/modules/terminal_filter.rs) | 按文本、正则或 HEX 搜索及筛选，维护命中定位和高亮。 |
 | [`src/core/capture.rs`](src/core/capture.rs) | 异步写入原始收发字节和可读日志，处理分段、磁盘余量和写入失败。 |
-| [`src/modules/settings.rs`](src/modules/settings.rs)、[`src/app/config_save.rs`](src/app/config_save.rs)、[`src/core/config.rs`](src/core/config.rs) | 在设置弹窗中编辑设置和导入主题，调度配置保存，读写配置文件。 |
+| [`src/modules/settings.rs`](src/modules/settings.rs)、[`src/app/config_save.rs`](src/app/config_save.rs)、[`src/core/config.rs`](src/core/config.rs) | 在设置弹窗中编辑设置和切换内置外观，调度配置保存，读写配置文件。 |
 | [`src/modules/command_panel.rs`](src/modules/command_panel.rs)、[`src/core/commands.rs`](src/core/commands.rs) | 编辑、载入和发送常用命令，持久保存命令库。 |
 | [`src/components`](src/components) | 提供三栏布局、主题控件、图标和窗口装饰。 |
 
@@ -41,7 +41,7 @@ Comet 使用 Rust、eframe/egui 和 OpenGL，在 Windows 上启动为桌面串�
 
 | 文件或目录 | 保存内容 |
 | --- | --- |
-| 程序旁的 `comet_config.json` | 主题、拖动窗口时的透明选项、启动时的收发偏好和自动保存设置。 |
+| 程序旁的 `comet_config.json` | 浅色或深色外观、拖动窗口时的透明选项、启动时的收发偏好和自动保存设置。 |
 | 程序旁的 `comet_commands.json` | 常用命令名称、内容和发送格式。并发保存由同目录的 `comet_commands.json.lock` 协调。 |
 | `data/` 或设置中指定的目录 | 按串口连接及分段写入的 `*-rx.bin`、`*-tx.bin` 和 UTF-8 `.log`。 |
 | 程序旁的 `logs/` | 应用运行日志，命名为 `comet_<启动时间>_<进程编号>.log`。启动时清理超过 7 天的 Comet 运行日志，旧版日志保留。 |
@@ -50,7 +50,7 @@ Comet 使用 Rust、eframe/egui 和 OpenGL，在 Windows 上启动为桌面串�
 
 配置修改在 500 毫秒内合并，后台每次写入一份快照。保存使用同目录的 `comet_config.json.lock`；加锁后比较上次读取或写入的内容，检测到外部变更时拒绝覆盖。启动时无法读取或解析配置的，本次运行不启用保存，原文件保持不变。常用命令的文件读写也在后台执行。配置先写入同目录的临时文件，再替换正式文件。写失败后保留未保存状态，每隔 5 秒重试，同一次持续失败只提示一次。保存期间的新修改进入下一次快照。退出时先处理队列里剩余的设置消息，再按顺序完成已有写入和最新配置的补写。两次写入的等待共用 2 秒时限，超时会记录警告并结束配置保存流程。
 
-选择主题和自动保存目录使用独立 STA 线程上的 Windows 文件选择器。界面接收选中结果，并在主题校验通过后或选定目录后提交对应配置事件。取消或关闭设置不会产生迟到的设置更新。自动保存目录留空时，输入框提示程序旁的绝对路径，配置仍保存为空以便移动程序目录。
+选择自动保存目录使用独立 STA 线程上的 Windows 目录选择器。界面收到所选目录后提交配置事件。取消选择或关闭设置会丢弃选择结果。自动保存目录留空时，输入框提示程序旁的绝对路径，配置仍保存为空以便移动程序目录。
 
 串口自动保存默认关闭。每次打开串口时取得保存选项、目录、单文件大小和时长的快照，启用保存时为本次连接创建独立目录。磁盘写入通过独立的有界批队列，短时聚合小分片并保留各事件的时间和方向。RX BIN、TX BIN 和 UTF-8 LOG 共用从 `000001` 开始的段号。每个文件按写入的实际字节数计量，包括可读日志的格式开销与转义。任一文件写入下一条记录后将超过大小上限，或从本段首次写入算起达到时长上限时，已打开的文件一起轮转。后续有对应数据时才会创建下一段文件。两个上限默认分别为 64 MiB 和 30 分钟，可分别调整。
 

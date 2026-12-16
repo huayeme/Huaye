@@ -1,11 +1,5 @@
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Picker {
-    Theme,
-    Directory,
-}
-
 #[cfg(windows)]
 pub(super) fn owner(frame: &eframe::Frame) -> Option<isize> {
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -22,8 +16,7 @@ pub(super) fn owner(_: &eframe::Frame) -> Option<isize> {
 }
 
 #[cfg(windows)]
-pub(super) fn choose(
-    kind: Picker,
+pub(super) fn choose_directory(
     owner: Option<isize>,
     folder: Option<&Path>,
 ) -> Result<Option<PathBuf>, String> {
@@ -35,9 +28,9 @@ pub(super) fn choose(
         COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
     };
     use windows::Win32::UI::Shell::{
-        Common::COMDLG_FILTERSPEC, FileOpenDialog, IFileOpenDialog, IShellItem,
-        SHCreateItemFromParsingName, FOS_DONTADDTORECENT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM,
-        FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+        FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName,
+        FOS_DONTADDTORECENT, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST,
+        FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
     };
 
     struct Apartment;
@@ -57,20 +50,8 @@ pub(super) fn choose(
                 CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
             let options =
                 FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR | FOS_DONTADDTORECENT;
-            match kind {
-                Picker::Theme => {
-                    dialog.SetTitle(w!("选择主题文件"))?;
-                    dialog.SetOptions(options | FOS_FILEMUSTEXIST)?;
-                    dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
-                        pszName: w!("JSON 文件 (*.json)"),
-                        pszSpec: w!("*.json"),
-                    }])?;
-                }
-                Picker::Directory => {
-                    dialog.SetTitle(w!("选择自动保存目录"))?;
-                    dialog.SetOptions(options | FOS_PICKFOLDERS)?;
-                }
-            }
+            dialog.SetTitle(w!("选择自动保存目录"))?;
+            dialog.SetOptions(options | FOS_PICKFOLDERS)?;
             if let Some(folder) = folder {
                 // The default save directory may not exist yet. Start at its parent.
                 let folder = folder.ancestors().find(|candidate| candidate.is_dir());
@@ -102,12 +83,11 @@ pub(super) fn choose(
             Ok(Some(PathBuf::from(path)))
         }
     };
-    run().map_err(|error| format!("无法打开或读取文件选择器：{error}"))
+    run().map_err(|error| format!("无法打开或读取目录选择器：{error}"))
 }
 
 #[cfg(not(windows))]
-pub(super) fn choose(
-    _: Picker,
+pub(super) fn choose_directory(
     _: Option<isize>,
     _: Option<&Path>,
 ) -> Result<Option<PathBuf>, String> {

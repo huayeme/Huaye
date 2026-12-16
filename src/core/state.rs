@@ -31,7 +31,10 @@ mod tests {
         let state = GlobalState::default();
         assert!(state.drag_transparent_enabled);
         assert!(state.version.ends_with("(Modular)"));
-        assert_eq!(state.theme.name, "极简纯白");
+        assert_eq!(
+            state.theme.appearance,
+            crate::core::theme::Appearance::Light
+        );
     }
 
     #[test]

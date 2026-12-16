@@ -28,6 +28,7 @@ svg_icons! {
     Wave => "mingcute/audio-waveform.svg",
     Send => "mingcute/send-plane.svg",
     Refresh => "mingcute/refresh-2.svg",
+    Info => "mingcute/information.svg",
     Down => "mingcute/arrow-down.svg",
     Up => "mingcute/arrow-up.svg",
     Trash => "mingcute/delete.svg",
@@ -49,6 +50,8 @@ svg_icons! {
     PanelClose => "mingcute/layout-rightbar-close.svg",
     Edit => "mingcute/edit-2.svg",
     ChevronDown => "mingcute/down-small.svg",
+    ChevronLeft => "chevron-left.svg",
+    ChevronRight => "chevron-right.svg",
     ChevronUp => "mingcute/up-small.svg",
     Success => "mingcute/check-circle.svg",
     Warning => "mingcute/alert.svg",
@@ -218,6 +221,23 @@ mod tests {
                     "{icon:?}"
                 );
                 assert_eq!(image.pixels()[0].a(), 0, "{icon:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn navigation_chevrons_have_the_same_visible_height_as_close() {
+        for scale in [1, 2] {
+            let size = super::super::controls::TOOL_ICON_SIZE as u32 * scale;
+            let ink_height = |icon: Icon| {
+                icon.rasterize(size, size, false)
+                    .pixels()
+                    .chunks_exact(size as usize)
+                    .filter(|row| row.iter().any(|pixel| pixel.a() > 32))
+                    .count()
+            };
+            for arrow in [Icon::ChevronLeft, Icon::ChevronRight] {
+                assert!(ink_height(arrow).abs_diff(ink_height(Icon::Close)) <= scale as usize);
             }
         }
     }

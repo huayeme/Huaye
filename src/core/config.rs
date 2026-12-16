@@ -1,5 +1,5 @@
 use super::{explicit_path, portable_subdirectory, program_directory, read_portable_file};
-use super::{resolve_portable_path, theme::ThemeConfig, write_atomic};
+use super::{resolve_portable_path, theme::Appearance, write_atomic};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
@@ -89,7 +89,8 @@ impl CapturePreferences {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
-    pub theme: ThemeConfig,
+    #[serde(alias = "theme", deserialize_with = "deserialize_appearance")]
+    pub appearance: Appearance,
     pub drag_transparent_enabled: bool,
     pub serial_preferences: SerialPreferences,
     pub capture_preferences: CapturePreferences,
@@ -98,12 +99,32 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            theme: ThemeConfig::default(),
+            appearance: Appearance::default(),
             drag_transparent_enabled: true,
             serial_preferences: SerialPreferences::default(),
             capture_preferences: CapturePreferences::default(),
         }
     }
+}
+
+fn deserialize_appearance<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Appearance, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum SavedAppearance {
+        BuiltIn(Appearance),
+        Legacy {
+            #[serde(default)]
+            is_dark: bool,
+        },
+    }
+
+    Ok(match SavedAppearance::deserialize(deserializer)? {
+        SavedAppearance::BuiltIn(appearance) => appearance,
+        SavedAppearance::Legacy { is_dark: true } => Appearance::Dark,
+        SavedAppearance::Legacy { is_dark: false } => Appearance::Light,
+    })
 }
 
 pub struct ConfigFile {
@@ -220,9 +241,6 @@ impl AppConfig {
 
     fn from_saved_json(content: &str) -> serde_json::Result<Self> {
         let mut config: Self = serde_json::from_str(content)?;
-        config.theme.validate().map_err(|message| {
-            serde_json::Error::io(io::Error::new(io::ErrorKind::InvalidData, message))
-        })?;
         let defaults = CapturePreferences::default();
         if config.capture_preferences.segment_size_mib == 0 {
             config.capture_preferences.segment_size_mib = defaults.segment_size_mib;
@@ -230,37 +248,6 @@ impl AppConfig {
         if config.capture_preferences.segment_duration_minutes == 0 {
             config.capture_preferences.segment_duration_minutes = defaults.segment_duration_minutes;
         }
-        let new_stock_theme = ThemeConfig::default();
-        let radii = (config.theme.ui_rounding, config.theme.corner_proportion);
-        let current_radii = (
-            new_stock_theme.ui_rounding,
-            new_stock_theme.corner_proportion,
-        );
-        let palette = (config.theme.bg_color, config.theme.widget_bg_color);
-        let stock_palettes = [
-            (new_stock_theme.bg_color, new_stock_theme.widget_bg_color),
-            (new_stock_theme.bg_color, egui::Color32::from_gray(250)),
-            (
-                egui::Color32::from_rgb(243, 245, 249),
-                egui::Color32::from_rgb(241, 244, 249),
-            ),
-        ];
-
-        // 只更新与往版预设完全相同的样式，保留自定义主题和窗口行为。
-        if [current_radii, (12, 0.60), (20, 0.92)].contains(&radii)
-            && stock_palettes.contains(&palette)
-            && config.theme
-                == (ThemeConfig {
-                    ui_rounding: radii.0,
-                    corner_proportion: radii.1,
-                    bg_color: palette.0,
-                    widget_bg_color: palette.1,
-                    ..new_stock_theme.clone()
-                })
-        {
-            config.theme = new_stock_theme;
-        }
-
         Ok(config)
     }
 
@@ -316,7 +303,7 @@ mod tests {
                 .drag_transparent_enabled
         );
 
-        let invalid = br#"{"theme":{"ui_spacing":9999}}"#;
+        let invalid = br#"{"appearance":"invalid"}"#;
         fs::write(&path, invalid).unwrap();
         assert!(ConfigFile::open_at(path.clone()).is_err());
         assert!(first.save(&config).is_err());
@@ -328,12 +315,17 @@ mod tests {
 
     #[test]
     fn test_config_serialization() {
-        let config = AppConfig::default();
-        let json = serde_json::to_string(&config).unwrap();
-        assert!(json.contains("theme"));
-
-        let deserialized: AppConfig = serde_json::from_str(&json).unwrap();
-        assert_eq!(deserialized.theme.name, "极简纯白");
+        for (appearance, name) in [(Appearance::Light, "light"), (Appearance::Dark, "dark")] {
+            let config = AppConfig {
+                appearance,
+                ..AppConfig::default()
+            };
+            let json = serde_json::to_value(&config).unwrap();
+            assert_eq!(json["appearance"], name);
+            assert!(json.get("theme").is_none());
+            let deserialized: AppConfig = serde_json::from_value(json).unwrap();
+            assert_eq!(deserialized.appearance, appearance);
+        }
     }
 
     #[test]
@@ -410,57 +402,27 @@ mod tests {
     }
 
     #[test]
-    fn saved_stock_themes_use_current_defaults_without_resetting_window_behavior() {
-        let defaults = ThemeConfig::default();
-        for (bg_color, widget_bg_color, ui_rounding, corner_proportion) in [
-            (
-                defaults.bg_color,
-                egui::Color32::from_gray(250),
-                defaults.ui_rounding,
-                defaults.corner_proportion,
-            ),
-            (
-                egui::Color32::from_rgb(243, 245, 249),
-                egui::Color32::from_rgb(241, 244, 249),
-                12,
-                0.60,
-            ),
-            (
-                egui::Color32::from_rgb(243, 245, 249),
-                egui::Color32::from_rgb(241, 244, 249),
-                20,
-                0.92,
-            ),
-        ] {
-            let old = AppConfig {
-                theme: ThemeConfig {
-                    bg_color,
-                    widget_bg_color,
-                    ui_rounding,
-                    corner_proportion,
-                    ..defaults.clone()
-                },
-                drag_transparent_enabled: false,
-                ..AppConfig::default()
-            };
-            let json = serde_json::to_string(&old).unwrap();
-            let saved = AppConfig::from_saved_json(&json).unwrap();
-            assert!(saved.theme == defaults);
-            assert!(!saved.drag_transparent_enabled);
+    fn migrates_the_legacy_theme_without_resetting_other_settings() {
+        let config = AppConfig::from_saved_json(
+            r##"{
+                "theme": {"name":"自定义配色", "is_dark":true, "bg_color":"#123456", "ui_rounding":20},
+                "drag_transparent_enabled":false,
+                "serial_preferences":{"send_format":"Hex"},
+                "capture_preferences":{"raw":true, "directory":"serial"}
+            }"##,
+        )
+        .unwrap();
+        assert_eq!(config.appearance, Appearance::Dark);
+        assert!(!config.drag_transparent_enabled);
+        assert_eq!(config.serial_preferences.send_format, DisplayMode::Hex);
+        assert!(config.capture_preferences.raw);
+        assert_eq!(config.capture_preferences.directory, "serial");
+        for json in [r#"{}"#, r#"{"theme":{}}"#, r#"{"theme":{"is_dark":false}}"#] {
+            assert_eq!(
+                AppConfig::from_saved_json(json).unwrap().appearance,
+                Appearance::Light
+            );
         }
-    }
-
-    #[test]
-    fn saved_custom_theme_preserves_explicit_radii() {
-        let mut old = AppConfig::default();
-        old.theme.ui_rounding = 20;
-        old.theme.corner_proportion = 0.92;
-        old.theme.bg_color = egui::Color32::from_rgb(243, 245, 249);
-        old.theme.widget_bg_color = egui::Color32::from_rgb(241, 244, 249);
-        old.theme.body_font_size = 19;
-        let json = serde_json::to_string(&old).unwrap();
-        let saved = AppConfig::from_saved_json(&json).unwrap();
-        assert!(saved.theme == old.theme);
     }
 
     #[test]
@@ -504,7 +466,7 @@ mod tests {
         let tmp_path = config_test_path("replace");
         let mut config = AppConfig::default();
         config.save_to(&tmp_path).unwrap();
-        config.theme.name = "TestTheme".into();
+        config.appearance = Appearance::Dark;
         config.capture_preferences = CapturePreferences {
             raw: true,
             readable: true,
@@ -514,7 +476,7 @@ mod tests {
         config.save_to(&tmp_path).unwrap();
 
         let loaded = AppConfig::from_saved_json(&fs::read_to_string(&tmp_path).unwrap()).unwrap();
-        assert_eq!(loaded.theme.name, "TestTheme");
+        assert_eq!(loaded.appearance, Appearance::Dark);
         assert_eq!(loaded.capture_preferences, config.capture_preferences);
         remove_config_test_path(&tmp_path);
     }

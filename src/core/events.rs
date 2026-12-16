@@ -1,5 +1,5 @@
 use crate::core::config::{CapturePreferences, SerialPreferences};
-use crate::core::theme::ThemeConfig;
+use crate::core::theme::Appearance;
 use std::sync::OnceLock;
 
 pub static GLOBAL_EVENT_TX: OnceLock<flume::Sender<AppEvent>> = OnceLock::new();
@@ -7,7 +7,7 @@ pub static GLOBAL_EVENT_TX: OnceLock<flume::Sender<AppEvent>> = OnceLock::new();
 pub enum AppEvent {
     #[allow(dead_code)]
     LogMessage(String),
-    UpdateTheme(ThemeConfig),
+    UpdateAppearance(Appearance),
     UpdateDragTransparent(bool),
     UpdateSerialPreferences(SerialPreferences),
     UpdateCapturePreferences(CapturePreferences),
@@ -35,10 +35,12 @@ mod tests {
     }
 
     #[test]
-    fn test_app_event_update_theme() {
-        let theme = ThemeConfig::default();
-        let event = AppEvent::UpdateTheme(theme.clone());
-        assert!(matches!(event, AppEvent::UpdateTheme(t) if t.name == "极简纯白"));
+    fn test_app_event_update_appearance() {
+        let event = AppEvent::UpdateAppearance(Appearance::Dark);
+        assert!(matches!(
+            event,
+            AppEvent::UpdateAppearance(Appearance::Dark)
+        ));
     }
 
     #[test]
@@ -102,7 +104,7 @@ mod tests {
     fn test_app_event_all_variants() {
         let events = vec![
             AppEvent::LogMessage("test".to_string()),
-            AppEvent::UpdateTheme(ThemeConfig::default()),
+            AppEvent::UpdateAppearance(Appearance::Light),
             AppEvent::UpdateDragTransparent(true),
             AppEvent::UpdateSerialPreferences(SerialPreferences::default()),
             AppEvent::UpdateCapturePreferences(CapturePreferences::default()),

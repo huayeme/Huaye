@@ -8,6 +8,14 @@ mod modules;
 use eframe::egui;
 
 fn main() -> Result<(), eframe::Error> {
+    #[cfg(windows)]
+    let update_outcome = match core::update::handle_arguments() {
+        std::ops::ControlFlow::Break(()) => return Ok(()),
+        std::ops::ControlFlow::Continue(outcome) => outcome,
+    };
+    #[cfg(not(windows))]
+    let update_outcome = None;
+
     // 创建事件通道 (在日志初始化之前，以便 panic hook 能发送 FatalError)
     let (event_tx, event_rx) = flume::bounded(50_000);
 
@@ -66,12 +74,16 @@ fn main() -> Result<(), eframe::Error> {
                 window.set_undecorated_shadow(false);
             }
             setup_custom_fonts(&cc.egui_ctx);
-            Ok(Box::new(app::MyApp::new(event_rx)))
+            Ok(Box::new(app::MyApp::new(event_rx, update_outcome)))
         }),
     )
 }
 
 fn setup_custom_fonts(ctx: &egui::Context) {
+    ctx.all_styles_mut(|style| {
+        style.visuals.text_options.color_transfer_function =
+            egui::epaint::FontColorTransferFunction::Gamma(0.8);
+    });
     let mut fonts = egui::FontDefinitions::default();
     fonts.font_data.insert(
         "harmony".to_owned(),

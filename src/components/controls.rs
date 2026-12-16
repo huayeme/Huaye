@@ -1,5 +1,5 @@
 use super::icons::Icon;
-use crate::core::theme::ThemeConfig;
+use crate::core::theme::{Appearance, ThemeConfig};
 use egui::emath::GuiRounding as _;
 use egui::{
     pos2, vec2, Align, Align2, Color32, FontId, Painter, Rect, Response, RichText, ScrollArea,
@@ -68,16 +68,10 @@ pub fn field_line(t: &ThemeConfig) -> Stroke {
     Stroke::new(1.0, t.text_color.gamma_multiply(0.14))
 }
 
-pub fn menu_selection_fill(t: &ThemeConfig) -> Color32 {
-    t.title_bg_color
-        .to_opaque()
-        .lerp_to_gamma(t.text_color.to_opaque(), 0.10)
-}
-
 pub fn dropdown_menu(response: &Response, t: &ThemeConfig) -> egui::Popup<'static> {
     let surface = t.title_bg_color.to_opaque();
-    let highlight = menu_selection_fill(t);
-    let hover_fill = surface.lerp_to_gamma(t.text_color.to_opaque(), 0.07);
+    let selected_fill = t.widget_bg_color.to_opaque();
+    let hover_fill = surface.lerp_to_gamma(selected_fill, 0.65);
     let border = Stroke::new(1., t.text_color.gamma_multiply(0.24));
     let shadow = egui::epaint::Shadow {
         offset: [0, 3],
@@ -92,7 +86,7 @@ pub fn dropdown_menu(response: &Response, t: &ThemeConfig) -> egui::Popup<'stati
             visuals.window_fill = surface;
             visuals.window_stroke = border;
             visuals.popup_shadow = shadow;
-            visuals.selection.bg_fill = highlight;
+            visuals.selection.bg_fill = selected_fill;
             visuals.widgets.inactive.bg_fill = surface;
             visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
             for widget in [
@@ -220,11 +214,15 @@ pub fn dropdown_value<'a, T: PartialEq>(
 pub fn apply_theme(ui: &mut Ui, t: &ThemeConfig) {
     let ctx = ui.ctx().clone();
     let height = field_height(ui, t);
-    let mut visuals = if t.is_dark {
-        egui::Visuals::dark()
-    } else {
-        egui::Visuals::light()
+    let text_options = ctx.global_style().visuals.text_options;
+    let theme = match t.appearance {
+        Appearance::Light => egui::Theme::Light,
+        Appearance::Dark => egui::Theme::Dark,
     };
+    ctx.set_theme(theme);
+    let mut visuals = theme.default_visuals();
+    // egui rebuilds the glyph atlas when text rendering options change between frames.
+    visuals.text_options = text_options;
     visuals.panel_fill = Color32::TRANSPARENT;
     let rounding = egui::CornerRadius::same(t.ui_rounding);
     let surface = t.title_bg_color.to_opaque();
@@ -332,7 +330,7 @@ pub fn card(ui: &Ui, t: &ThemeConfig, rect: Rect) {
     ui.painter().rect(
         rect,
         t.panel_radius(),
-        t.title_bg_color.gamma_multiply(t.bg_opacity),
+        t.title_bg_color,
         line(t),
         StrokeKind::Inside,
     );
@@ -418,18 +416,22 @@ pub fn modal(id: egui::Id, t: &ThemeConfig) -> egui::Modal {
 
 pub fn filled_button(label: impl Into<String>, fill: Color32) -> egui::Button<'static> {
     let fill = fill.to_opaque();
+    egui::Button::new(RichText::new(label).color(on_fill_color(fill))).fill(fill)
+}
+
+fn on_fill_color(fill: Color32) -> Color32 {
     let rgb = egui::Rgba::from(fill);
     let luminance = 0.2126 * rgb.r() + 0.7152 * rgb.g() + 0.0722 * rgb.b();
     // 选取与底色对比度更高的黑色或白色。
-    let foreground = if luminance > 0.179 {
+    if luminance > 0.179 {
         Color32::BLACK
     } else {
         Color32::WHITE
-    };
-    egui::Button::new(RichText::new(label).color(foreground)).fill(fill)
+    }
 }
 
 pub const TOOL_SIZE: f32 = 27.;
+pub const TOOL_ICON_SIZE: f32 = 17.;
 
 /// Restrict sensitive buttons to an intentional activation without consuming input.
 pub fn button_activated(response: &Response) -> bool {
@@ -504,7 +506,7 @@ fn paint_tool(
     glyph.paint(
         ui.painter(),
         r.center(),
-        17.,
+        TOOL_ICON_SIZE,
         if active || response.hovered() || response.has_focus() {
             t.logo_color
         } else {
@@ -735,7 +737,7 @@ pub fn status(
     painter.rect(
         r,
         t.panel_radius(),
-        t.title_bg_color.gamma_multiply(t.bg_opacity),
+        t.title_bg_color,
         line(t),
         StrokeKind::Inside,
     );
@@ -845,8 +847,9 @@ fn switch_response(
         ui.painter()
             .rect_stroke(track, 9, Stroke::new(1., t.logo_color), StrokeKind::Inside);
     }
+    let thumb = Color32::WHITE.lerp_to_gamma(on_fill_color(t.logo_color), a);
     ui.painter()
-        .circle_filled(center + vec2(12. * a - 6., 0.), 7., Color32::WHITE);
+        .circle_filled(center + vec2(12. * a - 6., 0.), 7., thumb);
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -909,10 +912,41 @@ mod tests {
     }
 
     #[test]
-    fn dropdown_separates_the_menu_background_from_the_trigger_and_selected_row() {
+    fn switching_appearance_keeps_the_font_atlas() {
         let ctx = egui::Context::default();
-        ctx.global_style_mut(|style| style.animation_time = 0.);
-        let theme = ThemeConfig::default();
+        crate::setup_custom_fonts(&ctx);
+        let render = |appearance| {
+            let theme = ThemeConfig::for_appearance(appearance);
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                apply_theme(ui, &theme);
+                assert_eq!(ui.visuals().text_color(), theme.text_color);
+                ui.label("配色模式 Comet");
+            });
+            let rebuilt = output.textures_delta.set.iter().any(|(id, updates)| {
+                *id == egui::TextureId::default() && updates.iter().any(|delta| delta.pos.is_none())
+            });
+            output.textures_delta.clear();
+            rebuilt
+        };
+        render(Appearance::Light);
+        render(Appearance::Light);
+        for appearance in [Appearance::Dark, Appearance::Light] {
+            assert!(!render(appearance), "{appearance:?} switch");
+            assert!(!render(appearance), "{appearance:?} next frame");
+        }
+    }
+
+    #[test]
+    fn dropdown_separates_the_menu_background_from_the_trigger_and_selected_row() {
+        for appearance in [Appearance::Light, Appearance::Dark] {
+            check_dropdown_surfaces(appearance);
+        }
+    }
+
+    fn check_dropdown_surfaces(appearance: Appearance) {
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|style| style.animation_time = 0.);
+        let theme = ThemeConfig::for_appearance(appearance);
         let mut popup = None;
         let mut render = |open, pointer| {
             let mut trigger = Rect::NOTHING;
@@ -955,9 +989,7 @@ mod tests {
         };
         let trigger_fill = theme.widget_bg_color;
         let menu_fill = theme.title_bg_color;
-        let highlight = menu_selection_fill(&theme);
         assert_ne!(menu_fill, trigger_fill);
-        assert_ne!(menu_fill, highlight);
         let (idle, trigger, _) = render(false, pos2(300., 100.));
         let cursor = trigger.center();
         assert_eq!(fill_at(&idle, cursor), trigger_fill);
@@ -966,7 +998,7 @@ mod tests {
         render(true, cursor);
         let (opened, _, [selected, other]) = render(true, cursor);
         assert_eq!(fill_at(&opened, cursor), trigger_fill);
-        assert_eq!(fill_at(&opened, selected.center()), highlight);
+        assert_eq!(fill_at(&opened, selected.center()), trigger_fill);
         assert_eq!(fill_at(&opened, other.center()), menu_fill);
         let menu = opened
             .shapes
@@ -990,10 +1022,10 @@ mod tests {
         assert_eq!(menu.stroke.width, 1.);
         assert!(menu.stroke.color.a() > line(&theme).color.a());
         let (hovered, _, _) = render(true, other.center());
-        assert_eq!(fill_at(&hovered, selected.center()), highlight);
+        assert_eq!(fill_at(&hovered, selected.center()), trigger_fill);
         let hovered_fill = fill_at(&hovered, other.center());
         assert_ne!(hovered_fill, menu_fill);
-        assert_ne!(hovered_fill, highlight);
+        assert_ne!(hovered_fill, trigger_fill);
         let marks = hovered
             .shapes
             .iter()
